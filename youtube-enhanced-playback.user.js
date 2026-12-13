@@ -2,20 +2,22 @@
 // ==UserScript==
 // @name         YouTube Enhanced Playback
 // @namespace    YT_Ench_Play
-// @version      1.0.6
+// @version      1.0.7
 // @description  Enhance YouTube with timecode URL, 2x speed, improved title, and paused load
-// @match        https://www.youtube.com/watch*
+// @match        *://www.youtube.com/*
 // @updateURL    https://raw.githubusercontent.com/VeryVibed/youtube-enhanced-playback/main/youtube-enhanced-playback.user.js
 // @downloadURL  https://raw.githubusercontent.com/VeryVibed/youtube-enhanced-playback/main/youtube-enhanced-playback.user.js
 // @grant        none
 // ==/UserScript==
 
 (function () {
-    'use strict';
-
-    // Prevent two installed copies fighting over document.title/speed.
+// Prevent two installed copies fighting over document.title/speed.
     if (window.__YT_ENHANCED_PLAYBACK_LOADED__) return;
     window.__YT_ENHANCED_PLAYBACK_LOADED__ = true;
+
+    'use strict';
+
+
 
     const SPEEDS = [1, 1.5, 2];
     const DEFAULT_SPEED_INDEX = 2; // 2x
