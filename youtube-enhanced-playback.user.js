@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         YouTube Enhanced Playback
 // @namespace    YT_Ench_Play
-// @version      1.0.8
+// @version      1.0.9
 // @description  Enhance YouTube with timecode URL, 2x speed, improved title, paused load, and optional original-title restoration
 // @match        *://www.youtube.com/*
 // @run-at       document-start
@@ -50,6 +50,7 @@
     let antiTranslateUnavailable = false; // set after a failed request (this session)
     let antiTranslateScanInFlight = false;
     let antiTranslateScanQueued = false;
+    let antiTranslateObserver = null; // installed once; boot may call setup twice
     let antiTranslateGeneration = 0; // bumped on disable/key change; stale scans bail out
     const originalSnippetCache = new Map(); // videoId -> {title, description, channelTitle} | null
 
@@ -199,6 +200,8 @@
     function clearTitleLock() {
         lockedVideoId = null;
         lockedTitle = '';
+        lockedChannelName = '';
+        lockedVideoTitle = '';
         pendingTitle = '';
         pendingChecks = 0;
         titleLockGeneration += 1; // invalidate any in-flight retry chain
@@ -265,6 +268,8 @@
 
         lockedVideoId = videoId;
         lockedTitle = candidate;
+        lockedChannelName = channelName;
+        lockedVideoTitle = videoTitle;
         pendingTitle = '';
         pendingChecks = 0;
         applyLockedTitle();
@@ -491,8 +496,12 @@
 
         const target = findTitleTextElement(link);
         if (!target) return false;
-        if (target.dataset.ytEnhancedOriginalTitle === originalTitle) return false;
         const current = target.textContent || '';
+        // Marker check must not come first on its own: YouTube can
+        // overwrite text in place, leaving a stale marker for the
+        // original title that would otherwise skip re-restoring.
+        if (target.dataset.ytEnhancedOriginalTitle === originalTitle &&
+            textsMatch(current, originalTitle)) return false;
         if (!current.trim() || textsMatch(current, originalTitle)) {
             target.dataset.ytEnhancedOriginalTitle = originalTitle;
             return false;
@@ -551,7 +560,6 @@
             'h1.ytd-watch-metadata yt-formatted-string, #title h1 yt-formatted-string, #title h1, h1 yt-formatted-string'
         );
         if (titleElement && titleElement.textContent?.trim() &&
-            titleElement.dataset.ytEnhancedOriginalTitle !== originalTitle &&
             !textsMatch(titleElement.textContent, originalTitle)) {
             titleElement.textContent = originalTitle;
             titleElement.dataset.ytEnhancedOriginalTitle = originalTitle;
@@ -588,6 +596,8 @@
                 lockedTitle = candidate;
                 applyLockedTitle();
             }
+            applyLockedTitle();
+            setupTitleObserver();
             return;
         }
 
@@ -596,6 +606,7 @@
         lockedVideoTitle = originalTitle;
         lockedTitle = candidate;
         applyLockedTitle();
+        setupTitleObserver();
     }
 
     // Description restore. Deliberately text-only (no innerHTML/linkify):
@@ -605,7 +616,10 @@
         if (!element || !originalDescription) return false;
         const current = element.textContent || '';
         if (!current.trim()) return false;
-        if (element.dataset.ytEnhancedOriginalDescription === originalDescription) return false;
+        // As with titles: a stale marker after an in-place overwrite
+        // must not skip re-restoring.
+        if (element.dataset.ytEnhancedOriginalDescription === originalDescription &&
+            textsMatch(current, originalDescription)) return false;
         if (textsMatch(current, originalDescription)) {
             element.dataset.ytEnhancedOriginalDescription = originalDescription;
             return false;
@@ -708,16 +722,23 @@
     }
 
     function setupAntiTranslateObserver() {
+        if (antiTranslateObserver) return;
         const root = document.body || document.documentElement;
         if (!root || typeof MutationObserver !== 'function') return;
-        const observer = new MutationObserver(() => queueAntiTranslateScan());
-        observer.observe(root, { childList: true, subtree: true, characterData: true });
+        antiTranslateObserver = new MutationObserver(() => queueAntiTranslateScan());
+        antiTranslateObserver.observe(root, { childList: true, subtree: true, characterData: true });
     }
 
     function setAntiTranslateEnabled(enabled) {
         antiTranslateEnabled = Boolean(enabled && antiTranslateApiKey);
         antiTranslateUnavailable = false;
-        if (antiTranslateEnabled) queueAntiTranslateScan();
+        if (antiTranslateEnabled) {
+            // Enabling via the menu must install the observer too;
+            // otherwise only links in the DOM at this instant restore
+            // and later-rendered pages stay translated.
+            setupAntiTranslateObserver();
+            queueAntiTranslateScan();
+        }
     }
 
     async function promptForApiKey() {
@@ -756,6 +777,7 @@
         bumpAntiTranslateGeneration();
         await gmSetValue(YT_API_KEY_STORAGE_KEY, entered);
         await gmSetValue(ANTI_TRANSLATE_ENABLED_STORAGE_KEY, true);
+        setupAntiTranslateObserver();
         queueAntiTranslateScan();
     }
 
@@ -1014,7 +1036,7 @@
         const video = document.querySelector('video');
         if (!video) {
             if (attempt < INIT_MAX_ATTEMPTS) {
-                scheduleInitRetry(resetSpeed, attempt, generation);
+                scheduleInitRetry(resetSpeed, attempt + 1, generation);
             }
             return;
         }
@@ -1039,7 +1061,7 @@
 
         if (!ensureSpeedButton()) {
             if (attempt < INIT_MAX_ATTEMPTS) {
-                scheduleInitRetry(false, attempt, generation);
+                scheduleInitRetry(false, attempt + 1, generation);
             }
             return;
         }

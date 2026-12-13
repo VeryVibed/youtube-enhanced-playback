@@ -623,6 +623,116 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
     assert('failure: page title falls back to page text', env.document.title === 'Chill Channel — 13m - Translated Fail Title', env.document.title);
   }
 
+  console.log('TEST 13: menu-enable installs the observer (later-rendered related titles restore)');
+  {
+    const snippets = {
+      menu13: { title: 'Original Menu13', description: '', channelTitle: 'Chill Channel' },
+      rel13: { title: 'Original Rel13', description: '', channelTitle: 'Other' }
+    };
+    const env = makeEnv('https://www.youtube.com/watch?v=menu13', {
+      prompts: ['MENUKEY13'],
+      apiHandler: (url) => apiResponseFor(url, snippets)
+    });
+    buildWatchPage(env, { title: 'Translated Menu13' });
+    env.load();
+    await sleep(200);
+    const cmd = env.menuCommands.find(c => /original/.test(c.label));
+    cmd.fn();
+    await sleep(900);
+    assert('menu-enable installed observer (main restored)', env.registry.bySel['h1.ytd-watch-metadata yt-formatted-string'].textContent === 'Original Menu13', env.registry.bySel['h1.ytd-watch-metadata yt-formatted-string'].textContent);
+    const before = env.gmRequests.length;
+    const rel = new El('a', 'video-title'); rel.href = 'https://www.youtube.com/watch?v=rel13';
+    const relSpan = new El('span'); relSpan.textContent = 'Translated Rel13';
+    rel.appendChild(relSpan); env.body.appendChild(rel);
+    mutate();
+    await sleep(1400);
+    assert('later mutation triggers API request for new video', env.gmRequests.length > before && env.gmRequests.some(r => r.url.includes('rel13')), JSON.stringify(env.gmRequests.map(r => r.url)));
+    assert('later-rendered related title restored', relSpan.textContent === 'Original Rel13', relSpan.textContent);
+  }
+
+  console.log('TEST 14: YouTube overwriting a restored title in place is re-restored');
+  {
+    const snippets = {
+      main14: { title: 'Original Main14', description: 'Original desc14', channelTitle: 'Chill Channel' }
+    };
+    const env = makeEnv('https://www.youtube.com/watch?v=main14', {
+      gmStore: {
+        'ytEnhancedPlayback.youtubeDataApiKey': 'KEY14',
+        'ytEnhancedPlayback.originalTitlesEnabled': true
+      },
+      apiHandler: (url) => apiResponseFor(url, snippets)
+    });
+    buildWatchPage(env, { title: 'Translated Main14' });
+    const desc = new El('span'); desc.id = 'description-text'; desc.textContent = 'Translated desc14';
+    env.body.appendChild(desc);
+    env.registry.bySel['#description-text'] = desc;
+    env.load();
+    await sleep(1600);
+    const h1 = env.registry.bySel['h1.ytd-watch-metadata yt-formatted-string'];
+    assert('prep: h1 originally restored', h1.textContent === 'Original Main14', h1.textContent);
+    assert('prep: description originally restored', desc.textContent === 'Original desc14', desc.textContent);
+    h1.textContent = 'Translated again by YouTube';
+    desc.textContent = 'Translated desc again';
+    mutate();
+    await sleep(1200);
+    await sleep(700); // give a second mutation cycle a chance
+    mutate();
+    await sleep(1200);
+    assert('h1 re-restored after in-place overwrite', h1.textContent === 'Original Main14', h1.textContent);
+    assert('description re-restored after in-place overwrite', desc.textContent === 'Original desc14', desc.textContent);
+  }
+
+  console.log('TEST 15: SPA nav cannot inherit stale channel name via relock (failed-fetch cache kept)');
+  {
+    const snippets = {
+      bad15: null,
+      good15: { title: 'Original Good15', description: '', channelTitle: 'Chan Two' }
+    };
+    const env = makeEnv('https://www.youtube.com/watch?v=bad15', {
+      gmStore: {
+        'ytEnhancedPlayback.youtubeDataApiKey': 'KEY15',
+        'ytEnhancedPlayback.originalTitlesEnabled': true
+      },
+      apiHandler: (url) => apiResponseFor(url, snippets)
+    });
+    const page = buildWatchPage(env, { channel: 'Chan One', title: 'Translated Bad15', durText: '10:00' });
+    env.load();
+    await sleep(1600);
+    assert('first title locked with own channel', env.document.title === 'Chan One — 10m - Translated Bad15', env.document.title);
+    env.location.pathname = '/watch'; env.location.search = '?v=good15'; env.location.href = 'https://www.youtube.com/watch?v=good15';
+    env.registry.bySel['#upload-info a'].textContent = 'Chan Two';
+    env.registry.bySel['h1.ytd-watch-metadata yt-formatted-string'].textContent = 'Translated Good15';
+    env.registry.bySel['.ytp-time-duration'].textContent = '4:00';
+    env.document.title = 'Translated Good15 - YouTube';
+    env.fireDocument('yt-navigate-finish');
+    await sleep(1800);
+    assert('second title uses new channel + original', env.document.title === 'Chan Two — 4m - Original Good15', env.document.title);
+    assert('h1 restored for second video', env.registry.bySel['h1.ytd-watch-metadata yt-formatted-string'].textContent === 'Original Good15', env.registry.bySel['h1.ytd-watch-metadata yt-formatted-string'].textContent);
+  }
+
+  console.log('TEST 16: init retries terminate when the video never appears (bounded attempts)');
+  {
+    // No <video> ever: init() must exhaust its INIT_MAX_ATTEMPTS retries
+    // and stop scheduling -- proven by counting setTimeout calls made by
+    // the sandbox (retry timers are 500 ms). With the attempt counter
+    // not advancing, this would schedule unbounded 500 ms timers.
+    const env = makeEnv('https://www.youtube.com/watch?v=never16');
+    let retryTimers = 0;
+    const origSetTimeout = env.sandbox.setTimeout;
+    env.sandbox.setTimeout = (fn, ms, ...rest) => {
+      if (ms === 500) retryTimers++;
+      return origSetTimeout(fn, ms, ...rest);
+    };
+    env.load();
+    await sleep(300);
+    // 20 attempts x 500 ms = 10 s of retries; wait just past that.
+    await sleep(10500);
+    const afterExhaustion = retryTimers;
+    await sleep(1500);
+    assert('init retries terminated (no new 500ms timers after exhaustion)', retryTimers === afterExhaustion && afterExhaustion > 0 && afterExhaustion <= 25, `timers=${retryTimers} afterExhaustion=${afterExhaustion}`);
+    assert('page with no video ever: title untouched', env.document.title === 'Original Title - YouTube', env.document.title);
+  }
+
   console.log(`\n${passed} passed, ${failed} failed`);
   process.exit(failed ? 1 : 0);
 })().catch(e => { console.error('HARNESS ERROR', e); process.exit(2); });

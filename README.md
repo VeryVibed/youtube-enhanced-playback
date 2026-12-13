@@ -7,7 +7,7 @@ a shareable timecode URL, and optional restoration of original
 YouTube's own UI beyond adding one small button to the player controls.
 
 - **File:** [`youtube-enhanced-playback.user.js`](youtube-enhanced-playback.user.js)
-- **Version:** 1.0.8
+- **Version:** 1.0.9
 - **Runs on:** `*://www.youtube.com/*` (document-start), but only acts
   on `/watch?v=…` pages; all per-video state is cleared when you
   navigate away (Shorts, Home, …)
@@ -251,6 +251,7 @@ No license file has been added to this repository yet.
 
 | Version | Notes |
 | --- | --- |
+| 1.0.9 | Original-title restoration installed from the menu now also watches for later-rendered videos (observer installed on enable, and only once); titles/descriptions overwritten in place by YouTube are re-restored instead of being skipped behind a stale marker; clearing a title lock also clears channel/title state and the primary title lock records them, so an SPA relock can't inherit the previous video's channel; `init()` retry attempts now advance on both the no-video and no-controls paths, so retries terminate instead of looping forever |
 | 1.0.7 | `@run-at document-start` + immediate boot (no 1.5s post-load delay, raced autoplay less); deferred autoplay-block tick so YouTube's own play-button `play` event after a real click is honoured; `movie_player.setPlaybackRate` driven alongside the `playbackRate` property; title-retry chains from a previous navigation can no longer cancel the new video's lock; player-appearance safety net for late `<video>` elements; `getVideoId()` returns `''` off `/watch` so stale locks can't match a non-watch page |
 | 1.0.6 | Added `@updateURL`/`@downloadURL`; stale-retry generation guards; delayed-init no longer re-pauses an already-playing video; pause no longer stamps `t=0`/ended/stale-video times; non-watch SPA pages ignored; speed button restored after control-bar re-renders; invalid durations rejected; Ctrl/Cmd/Alt+`K` no longer releases the paused-load guard |
 | 1.0.5 | Original: timecode URL, 2× speed button, locked `Channel — Nm - Title` tab title, paused load |
