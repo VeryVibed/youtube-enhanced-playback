@@ -1,18 +1,24 @@
 # YouTube Enhanced Playback
 
-A userscript that enhances YouTube's watch page with four quality-of-life
+A userscript that enhances YouTube's watch page with quality-of-life
 features: a playback-speed button, a cleaner tab title, a paused load,
-and a shareable timecode URL — all without changing YouTube's own UI
-beyond adding one small button to the player controls.
+a shareable timecode URL, and optional restoration of original
+(untranslated) video titles/descriptions — all without changing
+YouTube's own UI beyond adding one small button to the player controls.
 
 - **File:** [`youtube-enhanced-playback.user.js`](youtube-enhanced-playback.user.js)
-- **Version:** 1.0.6
-- **Runs on:** `https://www.youtube.com/watch*` only
+- **Version:** 1.0.8
+- **Runs on:** `*://www.youtube.com/*` (document-start), but only acts
+  on `/watch?v=…` pages; all per-video state is cleared when you
+  navigate away (Shorts, Home, …)
 - **Requires:** a userscript manager such as
   [Tampermonkey](https://www.tampermonkey.net/) or
   [Violentmonkey](https://violentmonkey.github.io/)
-- **Permissions:** none (`@grant none`) — plain page script, no external
-  requests, no storage, no network calls
+- **Permissions:** GM storage + `GM_xmlhttpRequest` to
+  `www.googleapis.com`, used **only** by the opt-in original-title
+  feature (see below). With no API key stored the script makes no
+  network requests and stores nothing beyond what your manager keeps
+  for other scripts.
 
 ## Features
 
@@ -95,6 +101,38 @@ https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=123
   new source is loading) or at the end of the video, so shared `?t=`
   deep links are never clobbered.
 
+### 5. Original titles (opt-in, off by default)
+
+YouTube sometimes shows machine-translated versions of video titles
+(and descriptions). With an optional YouTube Data API v3 key, this
+script fetches each video's **original** snippet and puts the original
+title/description back — adapted from
+[YoutubeAutotranslateCanceler](https://github.com/adriaan1313/YoutubeAutotranslateCanceler)
+(MIT, Pierre Couy).
+
+- **Off by default, no key = no network.** Nothing is requested and
+  nothing is rewritten until you store a key *and* enable the feature.
+- **Enable it:** open the userscript-manager menu (Tampermonkey icon)
+  on any YouTube page and choose
+  *“YouTube Enhanced Playback: toggle original (untranslated) titles”*.
+  It prompts for a YouTube Data API v3 key
+  ([get one](https://developers.google.com/youtube/v3/getting-started),
+  enable **YouTube Data API v3**, create an API key). The key is stored
+  only in your userscript manager's storage on this device and sent
+  only to `www.googleapis.com`.
+- **Toggle behaviour:** invoking the menu item again while enabled
+  prompts again — paste a (new) key to keep/replace it, or leave the
+  box empty / Cancel to remove the stored key and disable the feature.
+  If you disabled it with a stored key, invoking the menu re-enables it.
+- **What gets restored:** the main video title (and fullscreen title),
+  the locked tab title, the main description, and titles of
+  related/referenced videos visible on the page. Restores are
+  text-only (no HTML injection), snippets are cached per session
+  (deleted/private videos are cached as misses and never re-requested),
+  and a failed request (bad key/quota/offline) disables fetching for
+  that session instead of retrying — the rest of the script keeps
+  working either way.
+
 ## Installation
 
 ### Via update URL (recommended — stays up to date)
@@ -123,7 +161,8 @@ updates automatically when the version in this repo increases.
    new userscript in your manager's dashboard).
 3. Open any YouTube watch page — e.g. `https://www.youtube.com/watch?v=...`.
 
-That's it. No configuration, accounts, or API keys are needed.
+That's it. No accounts or API keys are needed — the API key is only
+relevant for the optional original-titles feature (above).
 
 ## Usage
 
@@ -142,12 +181,15 @@ The script is a single IIFE with `'use strict'`. A guard flag
 (`window.__YT_ENHANCED_PLAYBACK_LOADED__`) prevents two installed
 copies from fighting over the title/speed.
 
-- **Init & SPA handling** — `init()` runs on first load (1.5 s after
-  `window.load`, to let the player settle) and on YouTube's
-  `yt-navigate-finish` event (debounced 300 ms). It binds listeners to
-  the `<video>` element once (tracked via `dataset.ytEnhancedBound`),
-  applies the speed, pauses for the paused-load, ensures the button,
-  and starts the title lock.
+- **Init & SPA handling** — the script runs at `document-start`, so
+  boot `init()` runs immediately (the first call simply retries until
+  the player exists) and on YouTube's `yt-navigate-finish` event
+  (debounced 300 ms). It binds listeners to the `<video>` element once
+  (tracked via `dataset.ytEnhancedBound`), applies the speed, pauses
+  for the paused-load, ensures the button, and starts the title lock.
+  A debounced `MutationObserver` safety net on the document element
+  binds a `<video>` that appears after the init retries are exhausted
+  (or never passes through `yt-navigate-finish`).
 - **Stale-work guards** — generation counters (`initGeneration`,
   `titleLockGeneration`) invalidate retry timers from a previous
   navigation, so a slow retry from the old video can never act on the
@@ -209,5 +251,6 @@ No license file has been added to this repository yet.
 
 | Version | Notes |
 | --- | --- |
+| 1.0.7 | `@run-at document-start` + immediate boot (no 1.5s post-load delay, raced autoplay less); deferred autoplay-block tick so YouTube's own play-button `play` event after a real click is honoured; `movie_player.setPlaybackRate` driven alongside the `playbackRate` property; title-retry chains from a previous navigation can no longer cancel the new video's lock; player-appearance safety net for late `<video>` elements; `getVideoId()` returns `''` off `/watch` so stale locks can't match a non-watch page |
 | 1.0.6 | Added `@updateURL`/`@downloadURL`; stale-retry generation guards; delayed-init no longer re-pauses an already-playing video; pause no longer stamps `t=0`/ended/stale-video times; non-watch SPA pages ignored; speed button restored after control-bar re-renders; invalid durations rejected; Ctrl/Cmd/Alt+`K` no longer releases the paused-load guard |
 | 1.0.5 | Original: timecode URL, 2× speed button, locked `Channel — Nm - Title` tab title, paused load |
