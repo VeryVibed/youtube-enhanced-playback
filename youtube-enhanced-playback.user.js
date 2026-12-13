@@ -2,12 +2,18 @@
 // ==UserScript==
 // @name         YouTube Enhanced Playback
 // @namespace    YT_Ench_Play
-// @version      1.0.7
-// @description  Enhance YouTube with timecode URL, 2x speed, improved title, and paused load
+// @version      1.0.8
+// @description  Enhance YouTube with timecode URL, 2x speed, improved title, paused load, and optional original-title restoration
 // @match        *://www.youtube.com/*
+// @run-at       document-start
 // @updateURL    https://raw.githubusercontent.com/VeryVibed/youtube-enhanced-playback/main/youtube-enhanced-playback.user.js
 // @downloadURL  https://raw.githubusercontent.com/VeryVibed/youtube-enhanced-playback/main/youtube-enhanced-playback.user.js
-// @grant        none
+// @grant        GM.getValue
+// @grant        GM.setValue
+// @grant        GM.deleteValue
+// @grant        GM.registerMenuCommand
+// @grant        GM_xmlhttpRequest
+// @connect      www.googleapis.com
 // ==/UserScript==
 
 (function () {
@@ -28,11 +34,32 @@
     const INIT_MAX_ATTEMPTS = 20;
     const INIT_RETRY_MS = 500;
 
+    // Optional anti-translate feature (no key stored = completely inert,
+    // no network requests). The key/enabled flag live in GM storage.
+    const YT_API_KEY_STORAGE_KEY = 'ytEnhancedPlayback.youtubeDataApiKey';
+    const ANTI_TRANSLATE_ENABLED_STORAGE_KEY = 'ytEnhancedPlayback.originalTitlesEnabled';
+    const YOUTUBE_DATA_API_URL = 'https://www.googleapis.com/youtube/v3/videos';
+    const ANTI_TRANSLATE_API_MAX_IDS = 50; // videos.list accepts at most 50 ids
+    const ANTI_TRANSLATE_CACHE_MAX = 100;
+    const ANTI_TRANSLATE_SCAN_DEBOUNCE_MS = 350;
+
+    let antiTranslateSettingsLoaded = false;
+    let antiTranslateSettingsPromise = null;
+    let antiTranslateEnabled = false;
+    let antiTranslateApiKey = '';
+    let antiTranslateUnavailable = false; // set after a failed request (this session)
+    let antiTranslateScanInFlight = false;
+    let antiTranslateScanQueued = false;
+    let antiTranslateGeneration = 0; // bumped on disable/key change; stale scans bail out
+    const originalSnippetCache = new Map(); // videoId -> {title, description, channelTitle} | null
+
     let speedIndex = DEFAULT_SPEED_INDEX;
 
     // Locked title state (per video)
     let lockedVideoId = null;
     let lockedTitle = '';
+    let lockedChannelName = '';
+    let lockedVideoTitle = '';
     let pendingTitle = '';
     let pendingChecks = 0;
     let titleRetryTimer = null;
@@ -62,13 +89,21 @@
         return element?.textContent?.trim().replace(/\s+/g, ' ') || '';
     }
 
+    // 'v' param of the current watch page, or '' when not on /watch.
     function getVideoId() {
-        return new URLSearchParams(window.location.search).get('v') || window.location.pathname;
+        if (window.location.pathname !== '/watch') return '';
+        return new URLSearchParams(window.location.search).get('v') || '';
     }
 
     function isWatchPage() {
         return window.location.pathname === '/watch' &&
-            new URLSearchParams(window.location.search).has('v');
+            new URLSearchParams(window.location.search).has('v') &&
+            Boolean(getVideoId());
+    }
+
+    // Nearest player element YouTube's internal API lives on, if any.
+    function getPlayer() {
+        return document.getElementById('movie_player');
     }
 
     function formatSpeed(speed) {
@@ -179,6 +214,7 @@
 
     function tryLockTitle(videoId, attempt = 0, generation = titleLockGeneration) {
         clearTimeout(titleRetryTimer);
+        titleRetryTimer = null;
         // Stale retry from a previous navigation: bail out.
         if (generation !== titleLockGeneration || getVideoId() !== videoId) return;
 
@@ -188,7 +224,11 @@
         }
 
         const channelName = getChannelName();
-        const videoTitle = getVideoTitle();
+        // Prefer the API's original title once fetched; until then the
+        // page text (possibly auto-translated) is used, and the title
+        // is re-locked when the original arrives (see below).
+        const originalTitle = getOriginalVideoTitle(videoId) || '';
+        const videoTitle = originalTitle || getVideoTitle();
 
         let minutes = convertToMinutes(
             document.querySelector('.ytp-time-duration')?.textContent || ''
@@ -228,6 +268,524 @@
         pendingTitle = '';
         pendingChecks = 0;
         applyLockedTitle();
+    }
+
+    /* ---------- Original titles (anti auto-translate, opt-in) ---------- */
+
+    // Adapted from YoutubeAutotranslateCanceler (MIT, Pierre Couy /
+    // adriaan1313): fetch each video's original snippet via the YouTube
+    // Data API and put the original title/description back wherever
+    // YouTube shows an auto-translated one. Unlike the original this
+    // is opt-in (no key stored => no requests at all), has no polling
+    // (observer/debounce driven), skips text we wrote ourselves, and
+    // never touches the page title behind the title lock's back.
+
+    function gmGetValue(key, fallback) {
+        return new Promise((resolve) => {
+            try {
+                const getter = window.GM?.getValue || (typeof GM_getValue === 'function' ? GM_getValue : null);
+                if (!getter) { resolve(fallback); return; }
+                const result = getter.call(window.GM || null, key, fallback);
+                if (result && typeof result.then === 'function') {
+                    result.then((value) => resolve(value ?? fallback),
+                        () => resolve(fallback));
+                } else {
+                    resolve(result ?? fallback);
+                }
+            } catch (_) {
+                resolve(fallback);
+            }
+        });
+    }
+
+    function gmSetValue(key, value) {
+        return new Promise((resolve) => {
+            try {
+                const setter = window.GM?.setValue || (typeof GM_setValue === 'function' ? GM_setValue : null);
+                if (!setter) { resolve(false); return; }
+                const result = setter.call(window.GM || null, key, value);
+                if (result && typeof result.then === 'function') {
+                    result.then(() => resolve(true), () => resolve(false));
+                } else {
+                    resolve(true);
+                }
+            } catch (_) {
+                resolve(false);
+            }
+        });
+    }
+
+    function gmDeleteValue(key) {
+        return new Promise((resolve) => {
+            try {
+                const deleter = window.GM?.deleteValue || (typeof GM_deleteValue === 'function' ? GM_deleteValue : null);
+                if (!deleter) { resolve(false); return; }
+                const result = deleter.call(window.GM || null, key);
+                if (result && typeof result.then === 'function') {
+                    result.then(() => resolve(true), () => resolve(false));
+                } else {
+                    resolve(true);
+                }
+            } catch (_) {
+                resolve(false);
+            }
+        });
+    }
+
+    // Settings load lazily so the menu command is registered even when
+    // GM storage is unavailable/empty; nothing fetches until a key exists.
+    // In-flight waits share one promise: the loaded-flag is only set once
+    // values are actually assigned, otherwise a concurrent caller that
+    // flips the flag early would read stale (empty) settings.
+    function loadAntiTranslateSettings() {
+        if (antiTranslateSettingsLoaded) return Promise.resolve();
+        if (!antiTranslateSettingsPromise) {
+            antiTranslateSettingsPromise = (async () => {
+                const [storedKey, storedEnabled] = await Promise.all([
+                    gmGetValue(YT_API_KEY_STORAGE_KEY, ''),
+                    gmGetValue(ANTI_TRANSLATE_ENABLED_STORAGE_KEY, false)
+                ]);
+                antiTranslateApiKey = typeof storedKey === 'string' ? storedKey.trim() : '';
+                antiTranslateEnabled = storedEnabled === true && Boolean(antiTranslateApiKey);
+                antiTranslateSettingsLoaded = true;
+            })().catch(() => {
+                antiTranslateSettingsLoaded = true;
+            });
+        }
+        return antiTranslateSettingsPromise;
+    }
+
+    function isAntiTranslateActive() {
+        return antiTranslateEnabled && Boolean(antiTranslateApiKey) && !antiTranslateUnavailable;
+    }
+
+    function getOriginalSnippet(videoId) {
+        if (!videoId || !originalSnippetCache.has(videoId)) return null;
+        return originalSnippetCache.get(videoId);
+    }
+
+    function getOriginalVideoTitle(videoId) {
+        return getOriginalSnippet(videoId)?.title || '';
+    }
+
+    function rememberOriginalSnippet(videoId, snippet) {
+        if (!videoId) return;
+        originalSnippetCache.set(videoId, snippet);
+        while (originalSnippetCache.size > ANTI_TRANSLATE_CACHE_MAX) {
+            const oldest = originalSnippetCache.keys().next().value;
+            if (oldest === undefined) break;
+            originalSnippetCache.delete(oldest);
+        }
+    }
+
+    function normalizeForComparison(text) {
+        return String(text || '').trim().replace(/\s+/g, ' ');
+    }
+
+    function textsMatch(a, b) {
+        return normalizeForComparison(a) === normalizeForComparison(b);
+    }
+
+    // ---- fetching (GM_xmlhttpRequest; no network without opt-in) ----
+
+    function gmXmlHttpRequest(details) {
+        return new Promise((resolve, reject) => {
+            try {
+                if (typeof window.GM_xmlhttpRequest === 'function') {
+                    window.GM_xmlhttpRequest({
+                        ...details,
+                        onload: (response) => resolve(response),
+                        onerror: (error) => reject(error instanceof Error ? error : new Error('GM_xmlhttpRequest failed')),
+                        ontimeout: () => reject(new Error('GM_xmlhttpRequest timed out'))
+                    });
+                    return;
+                }
+                if (typeof GM_xmlhttpRequest === 'function') {
+                    GM_xmlhttpRequest({
+                        ...details,
+                        onload: (response) => resolve(response),
+                        onerror: (error) => reject(error instanceof Error ? error : new Error('GM_xmlhttpRequest failed')),
+                        ontimeout: () => reject(new Error('GM_xmlhttpRequest timed out'))
+                    });
+                    return;
+                }
+                reject(new Error('GM_xmlhttpRequest is not available'));
+            } catch (error) {
+                reject(error instanceof Error ? error : new Error(String(error)));
+            }
+        });
+    }
+
+    async function fetchOriginalSnippets(ids) {
+        const uniqueIds = [...new Set(ids.filter(Boolean))];
+        if (!uniqueIds.length || !isAntiTranslateActive()) return;
+
+        const generation = antiTranslateGeneration;
+        const missing = uniqueIds.filter((id) => !originalSnippetCache.has(id));
+        if (!missing.length) return;
+
+        const batches = [];
+        for (let i = 0; i < missing.length; i += ANTI_TRANSLATE_API_MAX_IDS) {
+            batches.push(missing.slice(i, i + ANTI_TRANSLATE_API_MAX_IDS));
+        }
+
+        for (const batch of batches) {
+            if (generation !== antiTranslateGeneration || !isAntiTranslateActive()) return;
+
+            const url = `${YOUTUBE_DATA_API_URL}?part=snippet&id=${encodeURIComponent(batch.join(','))}&key=${encodeURIComponent(antiTranslateApiKey)}`;
+            let responseText = '';
+            try {
+                const response = await gmXmlHttpRequest({ method: 'GET', url, timeout: 15000 });
+                responseText = typeof response?.responseText === 'string' ? response.responseText : '';
+                const status = Number(response?.status) || 0;
+                if (status < 200 || status >= 300) throw new Error(`YouTube Data API HTTP ${status || 'error'}`);
+            } catch (_) {
+                // Bad key / quota / offline: stop fetching this session
+                // instead of retrying on every mutation of the page.
+                antiTranslateUnavailable = true;
+                return;
+            }
+
+            if (generation !== antiTranslateGeneration) return;
+
+            let data = null;
+            try { data = JSON.parse(responseText); } catch (_) { data = null; }
+            if (!data || data.kind !== 'youtube#videoListResponse' || !Array.isArray(data.items)) {
+                antiTranslateUnavailable = true;
+                return;
+            }
+
+            const found = new Set();
+            for (const item of data.items) {
+                const id = typeof item?.id === 'string' ? item.id : '';
+                const snippet = item?.snippet || {};
+                if (!id) continue;
+                found.add(id);
+                rememberOriginalSnippet(id, {
+                    title: typeof snippet.title === 'string' ? snippet.title : '',
+                    description: typeof snippet.description === 'string' ? snippet.description : '',
+                    channelTitle: typeof snippet.channelTitle === 'string' ? snippet.channelTitle : ''
+                });
+            }
+            // Videos the API did not return (deleted/private): cache the
+            // miss so we never re-request them in this session.
+            for (const id of batch) {
+                if (!found.has(id)) rememberOriginalSnippet(id, null);
+            }
+        }
+    }
+
+    // ---- restoring text on the page ----
+
+    function findTitleTextElement(link) {
+        if (!link) return null;
+        if (link.classList?.contains?.('ytd-playlist-panel-video-renderer')) {
+            return link.querySelector?.('#video-title') || null;
+        }
+        return link.querySelector?.('yt-formatted-string, span') || link;
+    }
+
+    function restoreTitleElement(link) {
+        const originalTitle = getOriginalVideoTitle(extractVideoIdFromHref(link?.href || link?.getAttribute?.('href') || ''));
+        if (!originalTitle) return false;
+
+        const target = findTitleTextElement(link);
+        if (!target) return false;
+        if (target.dataset.ytEnhancedOriginalTitle === originalTitle) return false;
+        const current = target.textContent || '';
+        if (!current.trim() || textsMatch(current, originalTitle)) {
+            target.dataset.ytEnhancedOriginalTitle = originalTitle;
+            return false;
+        }
+        target.textContent = originalTitle;
+        target.dataset.ytEnhancedOriginalTitle = originalTitle;
+        return true;
+    }
+
+    function extractVideoIdFromHref(href) {
+        if (!href) return '';
+        try {
+            const url = new URL(href, window.location.href);
+            const fromQuery = url.searchParams.get('v');
+            if (fromQuery) return fromQuery;
+            const shortsMatch = url.pathname.match(/^\/shorts\/([^/?#]+)/);
+            if (shortsMatch) return shortsMatch[1];
+        } catch (_) {
+            const match = String(href).match(/[?&]v=([^&#]+)/) || String(href).match(/\/shorts\/([^/?&#]+)/);
+            if (match) return match[1];
+        }
+        return '';
+    }
+
+    function collectAntiTranslateTitleLinks() {
+        const links = [];
+        const seen = new Set();
+        const add = (el) => {
+            if (el && !seen.has(el)) { seen.add(el); links.push(el); }
+        };
+
+        document.querySelectorAll?.(
+            'a#video-title-link, a#video-title, a.yt-lockup-metadata-view-model-wiz__title, ' +
+            'a.ytLockupMetadataViewModelTitle, a.yt-lockup-metadata-view-model__title'
+        )?.forEach?.(add);
+        document.querySelectorAll?.('a[id="video-title"], a[id="video-title-link"]')?.forEach?.(add);
+        document.querySelectorAll?.('#video-title, .ytp-videowall-still-info-title, .ytp-modern-videowall-still-info-title')?.forEach?.(add);
+        document.querySelectorAll?.('ytd-structured-description-video-lockup-renderer #title')?.forEach?.(add);
+
+        return links.filter((link) => {
+            const href = link?.href || link?.getAttribute?.('href') || '';
+            if (!extractVideoIdFromHref(href) && !link?.closest?.('a')) return false;
+            if (href.includes('/clip/')) return false;
+            if (link.classList?.contains?.('ytd-video-preview')) return false;
+            return true;
+        });
+    }
+
+    function restoreMainVideoTitleOnPage() {
+        if (!isWatchPage()) return;
+        const videoId = getVideoId();
+        const originalTitle = getOriginalVideoTitle(videoId);
+        if (!originalTitle) return;
+
+        const titleElement = document.querySelector(
+            'h1.ytd-watch-metadata yt-formatted-string, #title h1 yt-formatted-string, #title h1, h1 yt-formatted-string'
+        );
+        if (titleElement && titleElement.textContent?.trim() &&
+            titleElement.dataset.ytEnhancedOriginalTitle !== originalTitle &&
+            !textsMatch(titleElement.textContent, originalTitle)) {
+            titleElement.textContent = originalTitle;
+            titleElement.dataset.ytEnhancedOriginalTitle = originalTitle;
+        }
+
+        const fullscreenTitle = document.querySelector('.ytp-title-link');
+        if (fullscreenTitle && fullscreenTitle.textContent?.trim() &&
+            !textsMatch(fullscreenTitle.textContent, originalTitle)) {
+            fullscreenTitle.textContent = originalTitle;
+        }
+    }
+
+    function relockTitleWithOriginal(videoId) {
+        if (!videoId || !isWatchPage() || getVideoId() !== videoId) return;
+        const originalTitle = getOriginalVideoTitle(videoId);
+        if (!originalTitle) return;
+
+        const channelName = lockedChannelName || getChannelName();
+        if (!channelName) return;
+
+        let minutes = convertToMinutes(
+            document.querySelector('.ytp-time-duration')?.textContent || ''
+        );
+        if (!minutes) {
+            minutes = convertToMinutes(
+                formatDuration(document.querySelector('video')?.duration)
+            );
+        }
+        if (!minutes) return;
+
+        const candidate = `${channelName} — ${minutes}m - ${originalTitle}`;
+        if (lockedVideoId === videoId && textsMatch(lockedVideoTitle, originalTitle)) {
+            if (lockedTitle !== candidate) {
+                lockedTitle = candidate;
+                applyLockedTitle();
+            }
+            return;
+        }
+
+        lockedVideoId = videoId;
+        lockedChannelName = channelName;
+        lockedVideoTitle = originalTitle;
+        lockedTitle = candidate;
+        applyLockedTitle();
+    }
+
+    // Description restore. Deliberately text-only (no innerHTML/linkify):
+    // writing API text as HTML would be an XSS footgun and may be
+    // blocked by Trusted Types. Only the visible text is restored.
+    function restoreDescriptionText(element, originalDescription) {
+        if (!element || !originalDescription) return false;
+        const current = element.textContent || '';
+        if (!current.trim()) return false;
+        if (element.dataset.ytEnhancedOriginalDescription === originalDescription) return false;
+        if (textsMatch(current, originalDescription)) {
+            element.dataset.ytEnhancedOriginalDescription = originalDescription;
+            return false;
+        }
+        element.textContent = originalDescription;
+        element.dataset.ytEnhancedOriginalDescription = originalDescription;
+        return true;
+    }
+
+    function restoreMainVideoDescription() {
+        if (!isWatchPage()) return;
+        const snippet = getOriginalSnippet(getVideoId());
+        if (!snippet?.description) return;
+
+        const selectors = [
+            '#description-text',
+            '#expanded yt-attributed-string > span',
+            '#snippet yt-attributed-string > span',
+            '#description yt-attributed-string > span'
+        ];
+        for (const selector of selectors) {
+            const el = document.querySelector(selector);
+            if (el) restoreDescriptionText(el, snippet.description);
+        }
+    }
+
+    function restoreReferencedDescriptions() {
+        document.querySelectorAll?.('#description-text')?.forEach?.((descriptionEl) => {
+            const anchor = descriptionEl.parentElement?.querySelector?.('a');
+            const videoId = extractVideoIdFromHref(anchor?.href || anchor?.getAttribute?.('href') || '');
+            if (!videoId) return;
+            restoreDescriptionText(descriptionEl, getOriginalSnippet(videoId)?.description || '');
+        });
+    }
+
+    function applyOriginalTexts() {
+        if (!isAntiTranslateActive()) return;
+        for (const link of collectAntiTranslateTitleLinks()) restoreTitleElement(link);
+        restoreMainVideoTitleOnPage();
+        restoreMainVideoDescription();
+        restoreReferencedDescriptions();
+    }
+
+    // Throttled (not debounced): YouTube mutates constantly, and a
+    // trailing debounce reset by every mutation could starve the scan
+    // indefinitely. One pending timer max; the scan reads current DOM.
+    let antiTranslateScanTimer = null;
+
+    function queueAntiTranslateScan() {
+        if (antiTranslateScanTimer) return;
+        if (antiTranslateSettingsLoaded && !isAntiTranslateActive()) return;
+        antiTranslateScanTimer = setTimeout(() => {
+            antiTranslateScanTimer = null;
+            scanForOriginalTitles().catch(() => {});
+        }, ANTI_TRANSLATE_SCAN_DEBOUNCE_MS);
+    }
+
+    async function scanForOriginalTitles() {
+        if (antiTranslateScanInFlight) {
+            antiTranslateScanQueued = true;
+            return;
+        }
+        antiTranslateScanInFlight = true;
+        const generation = antiTranslateGeneration;
+        try {
+            await loadAntiTranslateSettings();
+            if (!isAntiTranslateActive()) return;
+            if (generation !== antiTranslateGeneration || !isAntiTranslateActive()) return;
+
+            const ids = new Set();
+            if (isWatchPage()) ids.add(getVideoId());
+
+            for (const link of collectAntiTranslateTitleLinks()) {
+                const anchor = link.tagName === 'A' ? link : link.closest?.('a');
+                const href = anchor?.href || anchor?.getAttribute?.('href') || '';
+                const id = extractVideoIdFromHref(href);
+                if (id) ids.add(id);
+            }
+
+            const missing = [...ids].filter((id) => id && !originalSnippetCache.has(id));
+            if (missing.length) await fetchOriginalSnippets(missing);
+            if (generation !== antiTranslateGeneration || !isAntiTranslateActive()) return;
+
+            applyOriginalTexts();
+
+            if (isWatchPage()) {
+                relockTitleWithOriginal(getVideoId());
+                restoreMainVideoTitleOnPage();
+                restoreMainVideoDescription();
+            }
+        } catch (_) {
+            // Fail soft: anti-translate must never break playback features.
+        } finally {
+            antiTranslateScanInFlight = false;
+            if (antiTranslateScanQueued) {
+                antiTranslateScanQueued = false;
+                queueAntiTranslateScan();
+            }
+        }
+    }
+
+    function setupAntiTranslateObserver() {
+        const root = document.body || document.documentElement;
+        if (!root || typeof MutationObserver !== 'function') return;
+        const observer = new MutationObserver(() => queueAntiTranslateScan());
+        observer.observe(root, { childList: true, subtree: true, characterData: true });
+    }
+
+    function setAntiTranslateEnabled(enabled) {
+        antiTranslateEnabled = Boolean(enabled && antiTranslateApiKey);
+        antiTranslateUnavailable = false;
+        if (antiTranslateEnabled) queueAntiTranslateScan();
+    }
+
+    async function promptForApiKey() {
+        const instructions = [
+            'Optional: restore original (untranslated) video titles.',
+            '',
+            'Paste your own YouTube Data API v3 key and press OK, or leave empty / Cancel to disable.',
+            'Get a key: https://developers.google.com/youtube/v3/getting-started',
+            'Enable "YouTube Data API v3" for the project, then create an API key.',
+            '',
+            'The key is stored only in your userscript manager storage on this device.',
+            'It is sent only to www.googleapis.com.'
+        ].join('\n');
+        let entered = '';
+        try {
+            entered = window.prompt(instructions, antiTranslateApiKey || '') || '';
+        } catch (_) {
+            entered = '';
+        }
+        entered = String(entered || '').trim();
+
+        if (!entered) {
+            bumpAntiTranslateGeneration();
+            antiTranslateApiKey = '';
+            antiTranslateEnabled = false;
+            antiTranslateUnavailable = false;
+            await gmDeleteValue(YT_API_KEY_STORAGE_KEY);
+            await gmSetValue(ANTI_TRANSLATE_ENABLED_STORAGE_KEY, false);
+            queueAntiTranslateScan();
+            return;
+        }
+
+        antiTranslateApiKey = entered;
+        antiTranslateEnabled = true;
+        antiTranslateUnavailable = false;
+        bumpAntiTranslateGeneration();
+        await gmSetValue(YT_API_KEY_STORAGE_KEY, entered);
+        await gmSetValue(ANTI_TRANSLATE_ENABLED_STORAGE_KEY, true);
+        queueAntiTranslateScan();
+    }
+
+    function bumpAntiTranslateGeneration() {
+        antiTranslateGeneration += 1;
+    }
+
+    async function toggleAntiTranslate() {
+        await loadAntiTranslateSettings();
+        if (!antiTranslateEnabled && antiTranslateApiKey) {
+            setAntiTranslateEnabled(true);
+            await gmSetValue(ANTI_TRANSLATE_ENABLED_STORAGE_KEY, true);
+            return;
+        }
+        // Enabled (turning off) or no key yet (collecting one): prompt.
+        // An empty/cancelled prompt clears the stored key and disables.
+        await promptForApiKey();
+    }
+
+    function registerAntiTranslateMenuCommand() {
+        const register = window.GM?.registerMenuCommand ||
+            (typeof GM_registerMenuCommand === 'function' ? GM_registerMenuCommand : null);
+        if (!register) return;
+        try {
+            register.call(window.GM || null,
+                'YouTube Enhanced Playback: toggle original (untranslated) titles',
+                () => { toggleAntiTranslate().catch(() => {}); });
+        } catch (_) {
+            // Menu registration is best-effort only.
+        }
     }
 
     /* ---------------- Speed button (vertically centered) ---------------- */
@@ -271,6 +829,10 @@
         // Also set defaultPlaybackRate so a fresh <video> element or a
         // new source YouTube injects inherits the speed.
         video.defaultPlaybackRate = SPEEDS[speedIndex];
+        // Drive the API a fresh element does not get from the property
+        // set alone; YouTube lets the API win over the raw property.
+        const player = getPlayer();
+        if (player && player.setPlaybackRate) player.setPlaybackRate(SPEEDS[speedIndex]);
     }
 
     function syncButtonLabel(button) {
@@ -338,16 +900,29 @@
     function onAutoplayPlay(event) {
         const video = event.currentTarget;
         if (pausedLoadVideoId && getVideoId() === pausedLoadVideoId) {
-            // Block YouTube's autoplay call; a real user click clears
-            // this flag first (see listeners registered below).
-            video.pause();
+            // Block YouTube's autoplay call. A real user click clears
+            // this flag first (see listeners registered below), and
+            // YouTube sometimes fires 'play' from its own
+            // play-button handler behind such a click — so the pause
+            // is deferred one tick and re-checked: if the user
+            // interacted in between, the play is honoured.
+            const guardFor = pausedLoadVideoId;
+            setTimeout(() => {
+                if (guardFor === pausedLoadVideoId && getVideoId() === pausedLoadVideoId) {
+                    video.pause();
+                }
+            }, 0);
         }
     }
 
     function clearPausedLoadOnUserPlay(event) {
         if (!(event.target instanceof Element)) return;
         const el = event.target;
-        if (el.closest('.ytp-play-button, .ytp-large-play-button, video')) {
+        // Only clicks/taps on the player or video mean "play". A click
+        // elsewhere (e.g. a playlist item) must not release the guard
+        // for the current video. document-start + capture-phase: the
+        // new video's paused-load decision depends on this having run.
+        if (el.closest('.ytp-play-button, .ytp-large-play-button, video, .ytp-chrome-bottom')) {
             pausedLoadVideoId = null;
             interactedVideoId = getVideoId();
         }
@@ -446,9 +1021,9 @@
 
         // Only a genuine navigation / first load resets speed and
         // requests a paused load. Retries pass false so they don't
-        // clobber a speed the user already picked. A delayed first
-        // init() must also not re-pause a video the user already
-        // pressed play on during the 1.5s startup window.
+        // clobber a speed the user already picked. The first init()
+        // must also not re-pause a video the user already pressed
+        // play on during the startup window.
         if (resetSpeed) {
             speedIndex = DEFAULT_SPEED_INDEX;
             pausedLoadVideoId = interactedVideoId === videoId ? null : videoId;
@@ -470,11 +1045,20 @@
         }
 
         tryLockTitle(videoId, 0);
+        queueAntiTranslateScan();
     }
 
     // SPA navigation: reset speed, load paused, clear old title lock, relock.
+    // Invalidate any title-retry chain for a different video up front, so
+    // the *old* chain cannot cancel the new video's (single timer slot).
     const debouncedInit = debounce(() => {
+        bumpAntiTranslateGeneration();
         if (lockedVideoId && lockedVideoId !== getVideoId()) clearTitleLock();
+        else if (titleRetryTimer) {
+            titleLockGeneration += 1;
+            clearTimeout(titleRetryTimer);
+            titleRetryTimer = null;
+        }
         init(true, 0);
     }, NAVIGATE_DEBOUNCE_MS);
     document.addEventListener('yt-navigate-finish', debouncedInit);
@@ -500,14 +1084,76 @@
     document.addEventListener('pointerdown', clearPausedLoadOnUserPlay, true);
     document.addEventListener('keydown', clearPausedLoadOnUserKey, true);
 
+    // Opt-in original-title restoration: inert until the user stores a
+    // YouTube Data API key via the userscript-manager menu command.
+    registerAntiTranslateMenuCommand();
+    loadAntiTranslateSettings().then(() => {
+        if (isAntiTranslateActive()) {
+            setupAntiTranslateObserver();
+            queueAntiTranslateScan();
+        }
+    }).catch(() => {});
+    document.addEventListener('DOMContentLoaded', () => {
+        loadAntiTranslateSettings().then(() => {
+            if (isAntiTranslateActive()) {
+                setupAntiTranslateObserver();
+                queueAntiTranslateScan();
+            }
+        }).catch(() => {});
+    });
+
     // No setInterval(title) anymore — that polling caused the flicker.
-    if (document.readyState === 'complete') {
-        setTimeout(() => init(true, 0), 1500);
-    } else {
-        window.addEventListener(
-            'load',
-            () => setTimeout(() => init(true, 0), 1500),
-            { once: true }
-        );
+
+    // Boot now: with @run-at document-start the first init() runs before
+    // the player exists and simply retries (same machinery init() already
+    // uses for late SPA players). A 1.5s post-load delay both raced
+    // against autoplay and fought a user who had already pressed play.
+    let booted = false;
+    function boot() {
+        if (booted) return;
+        booted = true;
+        init(true, 0);
     }
+    if (document.readyState === 'complete') {
+        boot();
+    } else {
+        // document-start: 'load' is far away; start now and let the
+        // retries (and the player safety net below) do their job.
+        window.addEventListener('load', boot, { once: true });
+        boot();
+    }
+
+    // Safety net: a <video> that appears after init()'s retries are
+    // exhausted (or never passes through yt-navigate-finish, e.g. a
+    // slow first paint) still gets speed + listeners + paused load.
+    // Debounced: the subtree mutates constantly.
+    const debouncedPlayerCheck = debounce(() => {
+        if (!isWatchPage()) return;
+        const video = document.querySelector('video');
+        if (!video) return;
+
+        const wasBound = Boolean(video.dataset.ytEnhancedBound);
+        if (!wasBound) {
+            // init() already tried for this navigation; don't let its
+            // retries fight this direct binding.
+            initGeneration += 1;
+            if (lockedVideoId && lockedVideoId !== getVideoId()) clearTitleLock();
+        }
+
+        applySpeed(video);
+        ensureVideoListeners(video);
+
+        if (pausedLoadVideoId === getVideoId()) {
+            video.autoplay = false;
+            video.pause();
+        }
+        queueAntiTranslateScan();
+
+        if (!wasBound && (!lockedVideoId || lockedVideoId !== getVideoId())) {
+            tryLockTitle(getVideoId(), 0);
+        }
+        if (!document.getElementById(BUTTON_ID)) ensureSpeedButton();
+    }, NAVIGATE_DEBOUNCE_MS);
+    const playerObserver = new MutationObserver(debouncedPlayerCheck);
+    playerObserver.observe(document.documentElement, { childList: true, subtree: true });
 })();

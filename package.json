@@ -1,0 +1,10 @@
+{
+  "name": "youtube-enhanced-playback",
+  "private": true,
+  "version": "1.0.8",
+  "description": "Userscript enhancing YouTube watch pages: speed button, cleaner tab title, paused load, timecode URL, optional original-title restoration.",
+  "scripts": {
+    "test": "node tests/test-harness.js",
+    "check": "node --check youtube-enhanced-playback.user.js && node tests/test-harness.js"
+  }
+}
