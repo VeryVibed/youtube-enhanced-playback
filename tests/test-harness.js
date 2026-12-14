@@ -217,6 +217,16 @@ function makeEnv(url, opts) {
   const windowListeners = {};
   const gmStore = Object.assign({}, opts.gmStore || {});
   const gmRequests = [];
+  const pageRequests = [];
+  const allRequests = () => pageRequests.concat(gmRequests);
+  // Captured script console + alerts, for TEST 24/25/26 assertions.
+  const consoleCalls = []; // { level, args } — args[0] should be '[YEP] '
+  const alerts = [];
+  const fakeConsole = {
+    log: (...a) => consoleCalls.push({ level: 'log', args: a }),
+    warn: (...a) => consoleCalls.push({ level: 'warn', args: a }),
+    error: (...a) => consoleCalls.push({ level: 'error', args: a }),
+  };
   const menuCommands = [];
   const promptAnswers = (opts.prompts || []).slice();
   const apiHandler = opts.apiHandler || null;
@@ -231,6 +241,7 @@ function makeEnv(url, opts) {
       window._lastPrompt = { message, def };
       return promptAnswers.length ? promptAnswers.shift() : '';
     },
+    alert(message) { alerts.push(String(message)); },
     GM: {
       async getValue(key, fallback) {
         return Object.prototype.hasOwnProperty.call(gmStore, key) ? gmStore[key] : fallback;
@@ -258,7 +269,33 @@ function makeEnv(url, opts) {
     }
   };
 
-  const env = { document, window, location, replaced, registry, documentElement, head, body, gmStore, gmRequests, menuCommands,
+  // Fake page XMLHttpRequest (the primary transport since 1.0.13, like
+  // the original YoutubeAutotranslateCanceler). Records into
+  // pageRequests; opts.pageXhrMode === 'throw' makes open() throw so
+  // the GM_xmlhttpRequest fallback path is exercised.
+  const pageXhrMode = opts.pageXhrMode || 'ok';
+  class FakeXHR {
+    open(method, url) {
+      this._method = method; this._url = url;
+      if (pageXhrMode === 'throw') throw new Error('page XHR blocked in test');
+    }
+    send() {
+      pageRequests.push({ method: this._method, url: this._url });
+      queueMicrotask(() => {
+        if (pageXhrMode === 'network-error') { this.onerror && this.onerror(new Error('network error in test')); return; }
+        if (!apiHandler) { this.onerror && this.onerror(new Error('no apiHandler in test')); return; }
+        let out;
+        try { out = apiHandler(this._url); } catch (e) { console.log('[HARNESS apiHandler error]', e && e.stack || e); this.onerror && this.onerror(e); return; }
+        Promise.resolve(out).then((res) => {
+          this.status = res && res.status !== undefined ? res.status : 200;
+          this.responseText = res && res.body !== undefined ? res.body : JSON.stringify(res && res.json !== undefined ? res.json : res);
+          this.onload && this.onload();
+        }, (e) => this.onerror && this.onerror(e));
+      });
+    }
+  }
+
+  const env = { document, window, location, replaced, registry, documentElement, head, body, gmStore, gmRequests, pageRequests, allRequests, consoleCalls, alerts, menuCommands,
     fireDocument(type, ev) {
       (document._listeners[type] || []).slice().forEach(l => l.fn(ev || {}));
     },
@@ -266,8 +303,8 @@ function makeEnv(url, opts) {
   };
   env.sandbox = {
     window, document, Element: El, HTMLElement: El, MutationObserver: MO,
-    URL, URLSearchParams, console,
-    setTimeout, clearTimeout, setInterval, clearInterval, queueMicrotask,
+    URL, URLSearchParams, console: fakeConsole,
+    setTimeout, clearTimeout, setInterval, clearInterval, queueMicrotask, XMLHttpRequest: FakeXHR,
     GM: window.GM, GM_xmlhttpRequest: window.GM_xmlhttpRequest,
     GM_getValue: (k, f) => window.GM.getValue(k, f),
     GM_setValue: (k, v) => window.GM.setValue(k, v),
@@ -525,7 +562,7 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
     env.registry.bySel['#description-text'] = desc;
     env.load();
     await sleep(1200);
-    assert('disabled: no API requests', env.gmRequests.length === 0, JSON.stringify(env.gmRequests.map(r => r.url)));
+    assert('disabled: no API requests', env.allRequests().length === 0, JSON.stringify(env.allRequests().map(r => r.url)));
     assert('disabled: h1 untouched', page && env.registry.bySel['h1.ytd-watch-metadata yt-formatted-string'].textContent === 'Translated ABC (h1)');
     assert('disabled: related title untouched', relSpan.textContent === 'Translated Related');
     assert('disabled: description untouched', desc.textContent === 'Translated description');
@@ -558,19 +595,19 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
     env.registry.bySel['#description-text'] = desc;
     env.load();
     await sleep(1600);
-    assert('enabled: API requested once-ish with key', env.gmRequests.length >= 1 && env.gmRequests[0].url.includes('key=TESTKEY10'), JSON.stringify(env.gmRequests.map(r => r.url)));
-    assert('enabled: API url targets googleapis videos', env.gmRequests.length > 0 && env.gmRequests[0].url.startsWith('https://www.googleapis.com/youtube/v3/videos?part=snippet&id='));
+    assert('enabled: API requested once-ish with key', env.allRequests().length >= 1 && env.allRequests()[0].url.includes('key=TESTKEY10'), JSON.stringify(env.allRequests().map(r => r.url)));
+    assert('enabled: API url targets googleapis videos', env.allRequests().length > 0 && env.allRequests()[0].url.startsWith('https://www.googleapis.com/youtube/v3/videos?part=snippet&id='));
     assert('enabled: h1 restored to original', env.registry.bySel['h1.ytd-watch-metadata yt-formatted-string'].textContent === 'Original Main Title', env.registry.bySel['h1.ytd-watch-metadata yt-formatted-string'].textContent);
     assert('enabled: tab title uses original', env.document.title === 'Chill Channel — 13m - Original Main Title', env.document.title);
     assert('enabled: related title restored', relSpan.textContent === 'Original Related Title', relSpan.textContent);
     assert('enabled: missing video title left alone', goneSpan.textContent === 'Gone Video', goneSpan.textContent);
     assert('enabled: description restored (text only)', desc.textContent === 'Original main description text', desc.textContent);
-    assert('enabled: request batch includes main+related+gone', env.gmRequests.length > 0 && /main10/.test(env.gmRequests[0].url) && /rel10/.test(env.gmRequests[0].url), env.gmRequests[0] && env.gmRequests[0].url);
+    assert('enabled: request batch includes main+related+gone', env.allRequests().length > 0 && /main10/.test(env.allRequests()[0].url) && /rel10/.test(env.allRequests()[0].url), env.allRequests()[0] && env.allRequests()[0].url);
     // caching: another mutation should not refetch already-cached ids
-    const before = env.gmRequests.length;
+    const before = env.allRequests().length;
     mutate();
     await sleep(700);
-    assert('enabled: cached ids not refetched', env.gmRequests.length === before, `${before} -> ${env.gmRequests.length}`);
+    assert('enabled: cached ids not refetched', env.allRequests().length === before, `${before} -> ${env.allRequests().length}`);
   }
 
   console.log('TEST 11: menu command prompts for key, stores it, enables; empty prompt disables');
@@ -585,14 +622,14 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
     buildWatchPage(env, { title: 'Translated Menu Title' });
     env.load();
     await sleep(200);
-    assert('menu: no requests before key set', env.gmRequests.length === 0);
+    assert('menu: no requests before key set', env.allRequests().length === 0);
     const cmd = env.menuCommands.find(c => /original/.test(c.label));
     assert('menu: command exists', !!cmd);
     cmd.fn();
     await sleep(1200);
     assert('menu: key stored in GM', env.gmStore['ytEnhancedPlayback.youtubeDataApiKey'] === 'MENUKEY11', JSON.stringify(env.gmStore));
     assert('menu: enabled flag stored', env.gmStore['ytEnhancedPlayback.originalTitlesEnabled'] === true);
-    assert('menu: request sent with entered key', env.gmRequests.some(r => r.url.includes('key=MENUKEY11')), JSON.stringify(env.gmRequests.map(r => r.url)));
+    assert('menu: request sent with entered key', env.allRequests().some(r => r.url.includes('key=MENUKEY11')), JSON.stringify(env.allRequests().map(r => r.url)));
     assert('menu: h1 restored after prompt', env.registry.bySel['h1.ytd-watch-metadata yt-formatted-string'].textContent === 'Original Menu Title', env.registry.bySel['h1.ytd-watch-metadata yt-formatted-string'].textContent);
     // second invocation with empty prompt disables + deletes key
     env.window.prompt = () => '';
@@ -609,15 +646,15 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
         'ytEnhancedPlayback.youtubeDataApiKey': 'BADKEY',
         'ytEnhancedPlayback.originalTitlesEnabled': true
       },
-      apiHandler: () => ({ status: 403, json: { error: { message: 'key invalid' } } })
+      apiHandler: () => ({ status: 400, json: { error: { message: 'API key not valid. Please pass a valid API key.', status: 'INVALID_ARGUMENT', errors: [{ reason: 'badRequest', message: 'API key not valid. Please pass a valid API key.' }] } } })
     });
     const { video, controls } = buildWatchPage(env, { title: 'Translated Fail Title' });
     env.load();
     await sleep(1500);
-    const afterFirst = env.gmRequests.length;
+    const afterFirst = env.allRequests().length;
     mutate();
     await sleep(800);
-    assert('failure: exactly one attempt, no retry storm', afterFirst >= 1 && env.gmRequests.length === afterFirst, `${afterFirst} -> ${env.gmRequests.length}`);
+    assert('failure: exactly one attempt, no retry storm', afterFirst >= 1 && env.allRequests().length === afterFirst, `${afterFirst} -> ${env.allRequests().length}`);
     assert('failure: speed still applied', video.playbackRate === 2);
     assert('failure: button still present', controls.children.some(c => c.id === 'custom-speed-button'));
     assert('failure: page title falls back to page text', env.document.title === 'Chill Channel — 13m - Translated Fail Title', env.document.title);
@@ -640,13 +677,13 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
     cmd.fn();
     await sleep(900);
     assert('menu-enable installed observer (main restored)', env.registry.bySel['h1.ytd-watch-metadata yt-formatted-string'].textContent === 'Original Menu13', env.registry.bySel['h1.ytd-watch-metadata yt-formatted-string'].textContent);
-    const before = env.gmRequests.length;
+    const before = env.allRequests().length;
     const rel = new El('a', 'video-title'); rel.href = 'https://www.youtube.com/watch?v=rel13';
     const relSpan = new El('span'); relSpan.textContent = 'Translated Rel13';
     rel.appendChild(relSpan); env.body.appendChild(rel);
     mutate();
     await sleep(1400);
-    assert('later mutation triggers API request for new video', env.gmRequests.length > before && env.gmRequests.some(r => r.url.includes('rel13')), JSON.stringify(env.gmRequests.map(r => r.url)));
+    assert('later mutation triggers API request for new video', env.allRequests().length > before && env.allRequests().some(r => r.url.includes('rel13')), JSON.stringify(env.allRequests().map(r => r.url)));
     assert('later-rendered related title restored', relSpan.textContent === 'Original Rel13', relSpan.textContent);
   }
 
@@ -771,6 +808,223 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
     env.load();
     await sleep(1200);
     assert('live title locked with LIVE segment', env.document.title === 'Live Chan — LIVE - Live Show', env.document.title);
+  }
+
+  console.log('TEST 19: clicking the speed button does NOT release the paused-load guard (1.0.12)');
+  {
+    const env = makeEnv('https://www.youtube.com/watch?v=guard19');
+    const { video, controls } = buildWatchPage(env);
+    env.load();
+    await sleep(80);
+    const btn = controls.children.find(c => c.id === 'custom-speed-button');
+    assert('prep: speed button present', !!btn);
+    assert('prep: video loads paused', video.paused === true);
+    // Cycle the speed (dispatches the script's own click handler).
+    btn.dispatch('click', { stopPropagation() {} });
+    assert('click cycled speed to 1x', video.playbackRate === 1 && btn.textContent === '1x', btn.textContent + ' ' + video.playbackRate);
+    // YouTube's autoplay now calls play(): the guard must still block it,
+    // even though the user "interacted" with the speed button.
+    video.play();
+    await sleep(30);
+    assert('speed-button click did not release guard (still paused)', video.paused === true);
+    // ...but the chosen speed sticks for the eventual real play.
+    const pb = new El('button'); pb.className = 'ytp-play-button';
+    env.body.appendChild(pb);
+    env.fireDocument('pointerdown', { target: pb });
+    video.play();
+    await sleep(30);
+    assert('real play still releases guard', video.paused === false);
+    assert('chosen speed kept after real play', video.playbackRate === 1, String(video.playbackRate));
+  }
+
+  console.log('TEST 20: seeking while paused stamps ?t=; seeking while playing does not (1.0.12)');
+  {
+    const env = makeEnv('https://www.youtube.com/watch?v=seek20');
+    const { video } = buildWatchPage(env);
+    env.load();
+    await sleep(80);
+    video.currentTime = 200;
+    video.paused = true;
+    video.dispatch('seeked');
+    assert('paused seek stamps ?t=200', env.replaced.includes('https://www.youtube.com/watch?t=200&v=seek20') || env.location.search.includes('t=200'), env.location.search);
+    // While playing, a seek must not churn the URL; the later pause does.
+    const stampsBefore = env.replaced.length;
+    video.currentTime = 300;
+    video.paused = false;
+    video.dispatch('seeked');
+    assert('playing seek does not stamp', env.replaced.length === stampsBefore, env.location.search);
+    video.paused = true;
+    video.dispatch('pause');
+    assert('pause after playing-seek stamps ?t=300', env.location.search.includes('t=300'), env.location.search);
+    // Paused seek to t=0 / near-end keeps the existing guards.
+    video.currentTime = 0;
+    video.paused = true;
+    const stampsAtZero = env.replaced.length;
+    video.dispatch('seeked');
+    assert('paused seek to t<1 does not stamp', env.replaced.length === stampsAtZero, env.location.search);
+    video.currentTime = 700;
+    video.ended = true;
+    const stampsEnded = env.replaced.length;
+    video.dispatch('seeked');
+    assert('paused seek when ended does not stamp', env.replaced.length === stampsEnded, env.location.search);
+  }
+
+  console.log('TEST 21: Shift+K and Space-on-a-control do NOT release the paused-load guard (1.0.12)');
+  {
+    const env = makeEnv('https://www.youtube.com/watch?v=keys21');
+    const { video } = buildWatchPage(env);
+    env.load();
+    await sleep(80);
+    // Shift+K is not the play shortcut.
+    env.fireDocument('keydown', { key: 'K', target: env.body });
+    video.play();
+    await sleep(30);
+    assert('Shift+K did not release guard (still paused)', video.paused === true);
+    // Lowercase k still releases.
+    env.fireDocument('keydown', { key: 'k', target: env.body });
+    video.play();
+    await sleep(30);
+    assert('lowercase k releases guard', video.paused === false);
+  }
+  {
+    const env = makeEnv('https://www.youtube.com/watch?v=keys21b');
+    const { video } = buildWatchPage(env);
+    env.load();
+    await sleep(80);
+    // Space with focus inside the control bar operates that control.
+    const chrome = new El('div'); chrome.className = 'ytp-chrome-bottom';
+    const seekBtn = new El('button'); seekBtn.className = 'ytp-progress-bar';
+    chrome.appendChild(seekBtn); env.body.appendChild(chrome);
+    env.fireDocument('keydown', { key: ' ', target: seekBtn });
+    video.play();
+    await sleep(30);
+    assert('Space on control-bar control did not release guard', video.paused === true);
+    // 'k' with the same focus still releases (global play shortcut).
+    env.fireDocument('keydown', { key: 'k', target: seekBtn });
+    video.play();
+    await sleep(30);
+    assert('k on control-bar control still releases guard', video.paused === false);
+  }
+
+  console.log('TEST 22: title-lock retries budget is the documented 20 x 500ms (1.0.12)');
+  {
+    // No channel/title ever appears: tryLockTitle must keep retrying for
+    // the full MAX_ATTEMPTS budget (previously double-incremented, so it
+    // only retried ~10 times / 5 s). Count the 500 ms timers the sandbox
+    // schedules during the first 6 s: the old code stopped at ~10.
+    const env = makeEnv('https://www.youtube.com/watch?v=title22');
+    const { video } = buildWatchPage(env, { channel: '', title: '' });
+    env.registry.bySel['#upload-info a'].textContent = '';
+    env.registry.bySel['h1.ytd-watch-metadata yt-formatted-string'].textContent = '';
+    let timers500 = 0;
+    const origSetTimeout = env.sandbox.setTimeout;
+    env.sandbox.setTimeout = (fn, ms, ...rest) => {
+      if (ms === 500) timers500++;
+      return origSetTimeout(fn, ms, ...rest);
+    };
+    env.load();
+    await sleep(6000);
+    // init succeeds immediately (video+controls exist), so 500 ms timers
+    // here are title retries: ~12 by 6 s with correct +1 stepping. The
+    // double-increment bug produced at most ~10 and then stopped for good.
+    assert('title retries still running past 5s (budget not halved)', timers500 >= 11, `timers500=${timers500}`);
+    assert('title never locked without channel/title', env.document.title === 'Original Title - YouTube', env.document.title);
+  }
+
+  console.log('TEST 23: reported 403 PERMISSION_DENIED is transient, not "invalid key" (1.0.13+)');
+  {
+    // Exact body Google returns when a referer-restricted key cannot be
+    // validated from the request (the user's bug report).
+    const env = makeEnv('https://www.youtube.com/watch?v=perm23', {
+      gmStore: {
+        'ytEnhancedPlayback.youtubeDataApiKey': 'WORKINGKEY23',
+        'ytEnhancedPlayback.originalTitlesEnabled': true
+      },
+      apiHandler: () => ({ status: 403, body: JSON.stringify({ error: { code: 403, message: 'Permission denied on the service.', status: 'PERMISSION_DENIED', errors: [{ domain: 'global', reason: 'forbidden', message: 'Permission denied on the service.' }] } }) })
+    });
+    const { video } = buildWatchPage(env, { title: 'Translated Perm23' });
+    env.load();
+    await sleep(1500);
+    assert('403: page-XHR request was made (visible in Network tab)', env.pageRequests.length >= 1, JSON.stringify(env.pageRequests));
+    assert('403: GM fallback NOT used on HTTP error', env.gmRequests.length === 0);
+    const joined = env.consoleCalls.map(c => c.args.map(String).join(' ')).join('\n');
+    assert('403: [YEP] error log explains it', /\[YEP\]/.test(joined) && /Permission denied on the service/.test(joined) && /403/.test(joined), joined.slice(0, 600));
+    assert('403: log does NOT claim key invalid / UNRESTRICTED', !/UNRESTRICTED/.test(joined) && !/rejected the key/.test(joined), joined.slice(0, 600));
+    assert('403: API key never logged (redacted)', !joined.includes('WORKINGKEY23') && /key=\*\*\*/.test(joined), joined.slice(0, 600));
+    assert('403: generic console popup shown', env.alerts.length >= 1 && env.alerts[0] === 'YouTube Enhanced Playback: an error occurred.\n\nPlease open the browser console (F12) and look for the [YEP] log messages for details.', JSON.stringify(env.alerts));
+    assert('403: speed/title still work', video.playbackRate === 2 && env.document.title === 'Chill Channel — 13m - Translated Perm23', env.document.title);
+    const reqsAfter403 = env.allRequests().length;
+    mutate(); await sleep(700);
+    assert('403: transient (backoff, no retry storm, not latched as fatal-with-alert-loop)', env.allRequests().length === reqsAfter403, `${reqsAfter403} -> ${env.allRequests().length}`);
+    assert('403: alert throttled to one popup', env.alerts.length === 1, JSON.stringify(env.alerts));
+  }
+
+  console.log('TEST 24: page XHR is primary transport; GM fallback only when page XHR throws (1.0.13+)');
+  {
+    const snippets = { main24: { title: 'Original Main24', description: '', channelTitle: 'Chill Channel' } };
+    const env = makeEnv('https://www.youtube.com/watch?v=main24', {
+      gmStore: { 'ytEnhancedPlayback.youtubeDataApiKey': 'KEY24', 'ytEnhancedPlayback.originalTitlesEnabled': true },
+      apiHandler: (url) => apiResponseFor(url, snippets)
+    });
+    buildWatchPage(env, { title: 'Translated Main24' });
+    env.load();
+    await sleep(1500);
+    assert('page XHR used', env.pageRequests.length >= 1 && env.pageRequests[0].url.includes('key=KEY24'), JSON.stringify(env.pageRequests));
+    assert('GM not used when page XHR works', env.gmRequests.length === 0);
+    assert('original restored via page XHR', env.registry.bySel['h1.ytd-watch-metadata yt-formatted-string'].textContent === 'Original Main24');
+  }
+  {
+    const snippets = { main24b: { title: 'Original Main24b', description: '', channelTitle: 'Chill Channel' } };
+    const env = makeEnv('https://www.youtube.com/watch?v=main24b', {
+      pageXhrMode: 'throw',
+      gmStore: { 'ytEnhancedPlayback.youtubeDataApiKey': 'KEY24B', 'ytEnhancedPlayback.originalTitlesEnabled': true },
+      apiHandler: (url) => apiResponseFor(url, snippets)
+    });
+    buildWatchPage(env, { title: 'Translated Main24b' });
+    env.load();
+    await sleep(1500);
+    assert('fallback: GM request used with youtube.com Referer', env.gmRequests.length >= 1 && env.gmRequests[0].headers && env.gmRequests[0].headers.Referer === 'https://www.youtube.com/', JSON.stringify(env.gmRequests.map(r => r.headers)));
+    assert('fallback: original restored', env.registry.bySel['h1.ytd-watch-metadata yt-formatted-string'].textContent === 'Original Main24b');
+    const joined = env.consoleCalls.map(c => c.args.map(String).join(' ')).join('\n');
+    assert('fallback: [YEP] warning explains transport switch', /\[YEP\]/.test(joined) && /GM_xmlhttpRequest/.test(joined), joined.slice(0, 600));
+  }
+
+  console.log('TEST 25: network error logs full request detail + generic popup; playback unaffected (1.0.14)');
+  {
+    const env = makeEnv('https://www.youtube.com/watch?v=net25', {
+      pageXhrMode: 'network-error',
+      gmStore: { 'ytEnhancedPlayback.youtubeDataApiKey': 'SECRETKEY25', 'ytEnhancedPlayback.originalTitlesEnabled': true },
+      apiHandler: () => { throw new Error('should not reach handler in network-error mode'); }
+    });
+    const { video, controls } = buildWatchPage(env, { title: 'Translated Net25' });
+    env.load();
+    await sleep(1600);
+    assert('network: page XHR attempted', env.pageRequests.length >= 1);
+    assert('network: GM fallback attempted', env.gmRequests.length >= 1, JSON.stringify(env.gmRequests.map(r => r.url)));
+    const joined = env.consoleCalls.map(c => c.args.map(String).join(' ')).join('\n');
+    assert('network: [YEP] log has redacted url + ids + transport', /\[YEP\]/.test(joined) && /key=\*\*\*/.test(joined) && /net25/.test(joined) && /GM_xmlhttpRequest/.test(joined), joined.slice(0, 800));
+    assert('network: API key never logged', !joined.includes('SECRETKEY25'));
+    assert('network: generic popup shown once', env.alerts.length === 1 && /browser console \(F12\)/.test(env.alerts[0]) && /\[YEP\]/.test(env.alerts[0]), JSON.stringify(env.alerts));
+    assert('network: every console call starts with [YEP] ', env.consoleCalls.length > 0 && env.consoleCalls.every(c => c.args[0] === '[YEP] '), JSON.stringify(env.consoleCalls.map(c => c.args[0])));
+    assert('network: speed/button/title unaffected', video.playbackRate === 2 && controls.children.some(c => c.id === 'custom-speed-button') && env.document.title === 'Chill Channel — 13m - Translated Net25', env.document.title);
+  }
+
+  console.log('TEST 26: all script console output is [YEP]-prefixed; fatal 400 uses generic popup (1.0.14)');
+  {
+    const env = makeEnv('https://www.youtube.com/watch?v=fatal26', {
+      gmStore: { 'ytEnhancedPlayback.youtubeDataApiKey': 'BAD26', 'ytEnhancedPlayback.originalTitlesEnabled': true },
+      apiHandler: () => ({ status: 400, body: JSON.stringify({ error: { code: 400, message: 'API key not valid. Please pass a valid API key.', status: 'INVALID_ARGUMENT', errors: [{ reason: 'badRequest', message: 'API key not valid. Please pass a valid API key.' }] } }) })
+    });
+    buildWatchPage(env, { title: 'Translated Fatal26' });
+    env.load();
+    await sleep(1500);
+    assert('fatal400: every console call [YEP]-prefixed', env.consoleCalls.length > 0 && env.consoleCalls.every(c => c.args[0] === '[YEP] '), JSON.stringify(env.consoleCalls.map(c => c.args[0])));
+    assert('fatal400: generic popup (no error specifics in popup)', env.alerts.length === 1 && env.alerts[0].startsWith('YouTube Enhanced Playback: an error occurred.') && !/400|not valid|BAD26/.test(env.alerts[0]), JSON.stringify(env.alerts));
+    const joined = env.consoleCalls.map(c => c.args.map(String).join(' ')).join('\n');
+    assert('fatal400: console explains HTTP 400 + invalid key, key redacted', /HTTP 400/.test(joined) && /API key not valid/.test(joined) && !joined.includes('BAD26') && /key=\*\*\*/.test(joined), joined.slice(0, 800));
+    const reqs = env.allRequests().length;
+    mutate(); await sleep(700);
+    assert('fatal400: latched off (no retry storm)', env.allRequests().length === reqs && env.alerts.length === 1, `${reqs} -> ${env.allRequests().length}, alerts=${env.alerts.length}`);
   }
 
   console.log(`\n${passed} passed, ${failed} failed`);
