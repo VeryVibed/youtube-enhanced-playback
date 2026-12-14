@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         YouTube Enhanced Playback
 // @namespace    YT_Ench_Play
-// @version      1.0.9
+// @version      1.0.11
 // @description  Enhance YouTube with timecode URL, 2x speed, improved title, paused load, and optional original-title restoration
 // @match        *://www.youtube.com/*
 // @run-at       document-start
@@ -47,7 +47,10 @@
     let antiTranslateSettingsPromise = null;
     let antiTranslateEnabled = false;
     let antiTranslateApiKey = '';
-    let antiTranslateUnavailable = false; // set after a failed request (this session)
+    let antiTranslateUnavailable = false; // set after a FATAL request failure (this session)
+    let antiTranslateRetryAt = 0; // next allowed fetch after a transient failure
+    let antiTranslateFailureCount = 0; // consecutive transient failures (backoff)
+    let antiTranslateFailureNotified = false; // already told the user this session
     let antiTranslateScanInFlight = false;
     let antiTranslateScanQueued = false;
     let antiTranslateObserver = null; // installed once; boot may call setup twice
@@ -242,14 +245,24 @@
             );
         }
 
-        if (!channelName || !videoTitle || !minutes) {
+        // Live streams have no finite duration ('LIVE' in the time
+        // display, Infinity metadata): lock without the minutes
+        // segment instead of retrying for 10 s and never locking.
+        const isLive = !minutes && (
+            /live/i.test(document.querySelector('.ytp-time-duration')?.textContent || '') ||
+            document.querySelector('video')?.duration === Infinity
+        );
+
+        if (!channelName || !videoTitle || (!minutes && !isLive)) {
             if (attempt < MAX_ATTEMPTS) {
                 scheduleTitleRetry(videoId, attempt, generation);
             }
             return;
         }
 
-        const candidate = `${channelName} — ${minutes}m - ${videoTitle}`;
+        const candidate = isLive
+            ? `${channelName} — LIVE - ${videoTitle}`
+            : `${channelName} — ${minutes}m - ${videoTitle}`;
 
         // Require two identical reads, 500ms apart, before locking.
         if (candidate !== pendingTitle) {
@@ -393,6 +406,64 @@
 
     // ---- fetching (GM_xmlhttpRequest; no network without opt-in) ----
 
+    // ---- API failure handling (users get feedback, fetches recover) ----
+
+    // Short, loggable description of an API failure without the key:
+    // Google's body is e.g. {"error":{...,"message":"API key not valid...",
+    // "status":"PERMISSION_DENIED"}} or errors[0].reason =
+    // 'apiKeyInvalid' | 'quotaExceeded' | 'userRateLimitExceeded'.
+    function describeApiError(status, bodyText) {
+        let detail = '';
+        try {
+            const data = JSON.parse(bodyText || '');
+            const err = data?.error || {};
+            const reason = err.errors?.[0]?.reason || err.status || '';
+            detail = [reason, err.message].filter(Boolean).join(': ');
+        } catch (_) { /* non-JSON body: status alone is enough */ }
+        return `HTTP ${status || 'error'}${detail ? ` (${detail})` : ''}`;
+    }
+
+    function isFatalApiFailure(status) {
+        // 400/401/403: bad key, referer-restricted key, or API not
+        // enabled — retrying won't fix these until the key changes.
+        // Everything else (429 quota, 5xx, network, timeout) is
+        // transient and must NOT latch the feature off for the session.
+        return status === 400 || status === 401 || status === 403;
+    }
+
+    function markAntiTranslateUnavailable(reason, { silent = false } = {}) {
+        antiTranslateUnavailable = true;
+        console.warn(
+            '[YouTube Enhanced Playback] Original titles unavailable: ' + reason +
+            ' Check the key (unrestricted, YouTube Data API v3 enabled) via the' +
+            ' userscript-manager menu, then reload the page.'
+        );
+        if (!silent && !antiTranslateFailureNotified) {
+            antiTranslateFailureNotified = true;
+            try {
+                window.alert(
+                    'YouTube Enhanced Playback: original titles could not be loaded.\n\n' +
+                    reason + '\n\n' +
+                    'The key is likely invalid, referer-restricted, or the YouTube' +
+                    ' Data API v3 is not enabled for it. Create an UNRESTRICTED key,' +
+                    ' then re-enter it from the Tampermonkey/Violentmonkey menu.\n' +
+                    'Details are in the browser console (F12).'
+                );
+            } catch (_) { /* alert blocked: console line above still stands */ }
+        }
+    }
+
+    function noteTransientFailure() {
+        // Back off exponentially (30s, 60s, ...) so a quota/5xx blip
+        // recovers on its own instead of disabling the feature.
+        antiTranslateFailureCount += 1;
+        const backoffMs = Math.min(30_000 * 2 ** (antiTranslateFailureCount - 1), 5 * 60_000);
+        antiTranslateRetryAt = Date.now() + backoffMs;
+        console.warn(
+            `[YouTube Enhanced Playback] Original-title request failed; retrying in ${Math.round(backoffMs / 1000)}s.`
+        );
+    }
+
     function gmXmlHttpRequest(details) {
         return new Promise((resolve, reject) => {
             try {
@@ -423,11 +494,12 @@
 
     async function fetchOriginalSnippets(ids) {
         const uniqueIds = [...new Set(ids.filter(Boolean))];
-        if (!uniqueIds.length || !isAntiTranslateActive()) return;
+        if (!uniqueIds.length || !isAntiTranslateActive()) return { ok: false, transient: false };
+        if (Date.now() < antiTranslateRetryAt) return { ok: false, transient: true };
 
         const generation = antiTranslateGeneration;
         const missing = uniqueIds.filter((id) => !originalSnippetCache.has(id));
-        if (!missing.length) return;
+        if (!missing.length) return { ok: true, transient: false };
 
         const batches = [];
         for (let i = 0; i < missing.length; i += ANTI_TRANSLATE_API_MAX_IDS) {
@@ -435,30 +507,42 @@
         }
 
         for (const batch of batches) {
-            if (generation !== antiTranslateGeneration || !isAntiTranslateActive()) return;
+            if (generation !== antiTranslateGeneration || !isAntiTranslateActive()) return { ok: false, transient: false };
 
             const url = `${YOUTUBE_DATA_API_URL}?part=snippet&id=${encodeURIComponent(batch.join(','))}&key=${encodeURIComponent(antiTranslateApiKey)}`;
             let responseText = '';
+            let status = 0;
             try {
                 const response = await gmXmlHttpRequest({ method: 'GET', url, timeout: 15000 });
                 responseText = typeof response?.responseText === 'string' ? response.responseText : '';
-                const status = Number(response?.status) || 0;
-                if (status < 200 || status >= 300) throw new Error(`YouTube Data API HTTP ${status || 'error'}`);
+                status = Number(response?.status) || 0;
+                if (status < 200 || status >= 300) {
+                    if (isFatalApiFailure(status)) {
+                        markAntiTranslateUnavailable(
+                            `YouTube Data API rejected the key (${describeApiError(status, responseText)}).`
+                        );
+                    } else {
+                        noteTransientFailure();
+                    }
+                    return { ok: false, transient: !isFatalApiFailure(status) };
+                }
             } catch (_) {
-                // Bad key / quota / offline: stop fetching this session
-                // instead of retrying on every mutation of the page.
-                antiTranslateUnavailable = true;
-                return;
+                // Network/timeout/transient: back off and retry later
+                // instead of latching the feature off for the session.
+                noteTransientFailure();
+                return { ok: false, transient: true };
             }
 
-            if (generation !== antiTranslateGeneration) return;
+            if (generation !== antiTranslateGeneration) return { ok: false, transient: false };
 
             let data = null;
             try { data = JSON.parse(responseText); } catch (_) { data = null; }
             if (!data || data.kind !== 'youtube#videoListResponse' || !Array.isArray(data.items)) {
-                antiTranslateUnavailable = true;
-                return;
+                noteTransientFailure();
+                return { ok: false, transient: true };
             }
+            antiTranslateFailureCount = 0;
+            antiTranslateRetryAt = 0;
 
             const found = new Set();
             for (const item of data.items) {
@@ -588,9 +672,16 @@
                 formatDuration(document.querySelector('video')?.duration)
             );
         }
-        if (!minutes) return;
+        // Live streams: minutes stay 0 here; mirror tryLockTitle.
+        const isLive = !minutes && (
+            /live/i.test(document.querySelector('.ytp-time-duration')?.textContent || '') ||
+            document.querySelector('video')?.duration === Infinity
+        );
+        if (!minutes && !isLive) return;
 
-        const candidate = `${channelName} — ${minutes}m - ${originalTitle}`;
+        const candidate = isLive
+            ? `${channelName} — LIVE - ${originalTitle}`
+            : `${channelName} — ${minutes}m - ${originalTitle}`;
         if (lockedVideoId === videoId && textsMatch(lockedVideoTitle, originalTitle)) {
             if (lockedTitle !== candidate) {
                 lockedTitle = candidate;
@@ -937,14 +1028,41 @@
         }
     }
 
+    // The only pointer targets that mean "play": the play buttons
+    // themselves, the video/large-play-button overlay, and the
+    // miniplayer's play button. Deliberately NOT '.ytp-chrome-bottom':
+    // that is the whole control bar, so a seek/settings/volume/speed
+    // click released the paused-load guard and the next autoplay
+    // source swap played through unchecked.
+    const USER_PLAY_SELECTOR =
+        '.ytp-play-button, .ytp-large-play-button, video, .ytp-miniplayer-button, .ytp-autonav-toggle-button';
+    // Fallback matching for the play button's title attribute: its
+    // localized label is e.g. 'Play (k)' / 'Abspielen (k)'. Matching
+    // just 'play'/'k' would miss other locales, so this is only a
+    // backstop if YouTube drops the class — class matching above is
+    // the primary path.
+    const USER_PLAY_TITLE_RE = /(?:^|\b)(play|abspielen|reproducir|lectura)(?:\b|[\s(])/i;
+
+    function isPlayControlElement(el) {
+        if (!el || typeof el.closest !== 'function') return false;
+        if (el.closest(USER_PLAY_SELECTOR)) return true;
+        const button = el.closest('button');
+        if (!button) return false;
+        const label = `${button.title || ''} ${button.getAttribute?.('aria-label') || ''}`;
+        return USER_PLAY_TITLE_RE.test(label);
+    }
+
     function clearPausedLoadOnUserPlay(event) {
-        if (!(event.target instanceof Element)) return;
         const el = event.target;
+        // Duck-type instead of `instanceof Element`: at
+        // document-start the sandbox/window may belong to a realm
+        // where this test is false for real DOM nodes.
+        if (!el || typeof el.closest !== 'function') return;
         // Only clicks/taps on the player or video mean "play". A click
         // elsewhere (e.g. a playlist item) must not release the guard
         // for the current video. document-start + capture-phase: the
         // new video's paused-load decision depends on this having run.
-        if (el.closest('.ytp-play-button, .ytp-large-play-button, video, .ytp-chrome-bottom')) {
+        if (isPlayControlElement(el)) {
             pausedLoadVideoId = null;
             interactedVideoId = getVideoId();
         }
@@ -957,15 +1075,19 @@
         if (event.ctrlKey || event.metaKey || event.altKey) return;
 
         const target = event.target;
+        // Duck-typed (not `instanceof`): at document-start the target
+        // may come from a realm where the check is false.
+        const tagName = typeof target?.tagName === 'string' ? target.tagName : '';
         if (
-            target instanceof HTMLElement &&
+            target &&
             (target.isContentEditable ||
-                ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName))
+                ['INPUT', 'TEXTAREA', 'SELECT'].includes(tagName))
         ) {
             return;
         }
         // Space on the speed button activates the button, not play.
-        if (target instanceof Element && target.closest('#' + BUTTON_ID)) return;
+        if (target && typeof target.closest === 'function' &&
+            target.closest('#' + BUTTON_ID)) return;
 
         pausedLoadVideoId = null;
         interactedVideoId = getVideoId();

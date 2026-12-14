@@ -733,6 +733,46 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
     assert('page with no video ever: title untouched', env.document.title === 'Original Title - YouTube', env.document.title);
   }
 
+  console.log('TEST 17: control-bar clicks (seek/settings/speed) do NOT release the paused-load guard');
+  {
+    const env = makeEnv('https://www.youtube.com/watch?v=guard17');
+    const { video } = buildWatchPage(env);
+    env.load();
+    await sleep(80);
+    // A click on the seek bar / chrome bottom must not count as play.
+    const chrome = new El('div'); chrome.className = 'ytp-chrome-bottom';
+    const seek = new El('div'); seek.className = 'ytp-progress-bar';
+    chrome.appendChild(seek); env.body.appendChild(chrome);
+    env.fireDocument('pointerdown', { target: seek });
+    video.play();
+    await sleep(30);
+    assert('seek-bar click did not release guard (still paused)', video.paused === true);
+    // Nor a click on the speed button area inside the controls.
+    const controls = env.body.querySelector('.ytp-right-controls');
+    const btn = controls && controls.children.find(c => c.id === 'custom-speed-button');
+    assert('prep: speed button present', !!btn);
+    if (btn) env.fireDocument('pointerdown', { target: btn });
+    video.play();
+    await sleep(30);
+    assert('speed-button click did not release guard', video.paused === true);
+    // A real play click (button with a Play aria-label, no class) releases.
+    const pb = new El('button'); pb.setAttribute('aria-label', 'Play (k)');
+    env.body.appendChild(pb);
+    env.fireDocument('pointerdown', { target: pb });
+    video.play();
+    await sleep(30);
+    assert('play-button aria-label click releases guard', video.paused === false);
+  }
+
+  console.log('TEST 18: live stream locks title as Channel — LIVE - Title');
+  {
+    const env = makeEnv('https://www.youtube.com/watch?v=live18');
+    const { video } = buildWatchPage(env, { channel: 'Live Chan', title: 'Live Show', duration: Infinity, durText: 'LIVE' });
+    env.load();
+    await sleep(1200);
+    assert('live title locked with LIVE segment', env.document.title === 'Live Chan — LIVE - Live Show', env.document.title);
+  }
+
   console.log(`\n${passed} passed, ${failed} failed`);
   process.exit(failed ? 1 : 0);
 })().catch(e => { console.error('HARNESS ERROR', e); process.exit(2); });

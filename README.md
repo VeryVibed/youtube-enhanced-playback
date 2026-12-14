@@ -7,7 +7,7 @@ a shareable timecode URL, and optional restoration of original
 YouTube's own UI beyond adding one small button to the player controls.
 
 - **File:** [`youtube-enhanced-playback.user.js`](youtube-enhanced-playback.user.js)
-- **Version:** 1.0.9
+- **Version:** 1.0.11
 - **Runs on:** `*://www.youtube.com/*` (document-start), but only acts
   on `/watch?v=…` pages; all per-video state is cleared when you
   navigate away (Shorts, Home, …)
@@ -52,7 +52,8 @@ Channel Name — 12m - My Video Title
 - The channel name and video title are read from the watch page.
 - The duration is shown in whole minutes, rounding up a partial minute
   (`12:01` → `13m`). It is read from the player's time display, falling
-  back to the `<video>` element's metadata.
+  back to the `<video>` element's metadata. Live streams (no finite
+  duration) lock as `Channel — LIVE - Title` instead.
 - The title is only locked after **two identical reads 500 ms apart**,
   so a half-rendered page can't produce a wrong title.
 - Once locked, a `MutationObserver` on `<head>` restores the title if
