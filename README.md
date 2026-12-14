@@ -7,7 +7,7 @@ a shareable timecode URL, and optional restoration of original
 YouTube's own UI beyond adding one small button to the player controls.
 
 - **File:** [`youtube-enhanced-playback.user.js`](youtube-enhanced-playback.user.js)
-- **Version:** 1.0.11
+- **Version:** 1.0.14
 - **Runs on:** `*://www.youtube.com/*` (document-start), but only acts
   on `/watch?v=…` pages; all per-video state is cleared when you
   navigate away (Shorts, Home, …)
@@ -18,7 +18,9 @@ YouTube's own UI beyond adding one small button to the player controls.
   `www.googleapis.com`, used **only** by the opt-in original-title
   feature (see below). With no API key stored the script makes no
   network requests and stores nothing beyond what your manager keeps
-  for other scripts.
+  for other scripts. (Since 1.0.13 the request itself is a page
+  `XMLHttpRequest` — like the original script — with
+  `GM_xmlhttpRequest` only as a fallback; see “Logging” below.)
 
 ## Features
 
@@ -82,7 +84,11 @@ How it works:
   YouTube handles your click or keypress, so a deliberate play always
   wins over the autoplay block.
 - Browser shortcuts such as Ctrl/Cmd/Alt+`K` do **not** count as a
-  play press, and typing in inputs/comments is ignored.
+  play press, and typing in inputs/comments is ignored. Likewise,
+  `Shift+K`, clicking the speed button (or seek/settings/volume
+  controls), and Space with focus inside the control bar do **not**
+  release the guard — only an explicit play (play button, video,
+  Space/`k` outside controls) does.
 
 ### 4. Timecode URL on pause
 
@@ -101,6 +107,9 @@ https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=123
 - The stamp is skipped when the pause happens at `t=0` (e.g. while a
   new source is loading) or at the end of the video, so shared `?t=`
   deep links are never clobbered.
+- Seeking **while paused** also updates `t` (a `seeked` event fires
+  with no following `pause`), so the copied URL matches the frame you
+  are looking at. Seeking while playing does not touch the URL.
 
 ### 5. Original titles (opt-in, off by default)
 
@@ -132,7 +141,21 @@ title/description back — adapted from
   (deleted/private videos are cached as misses and never re-requested),
   and a failed request (bad key/quota/offline) disables fetching for
   that session instead of retrying — the rest of the script keeps
-  working either way.
+  working either way. (Since 1.0.13 a `403 PERMISSION_DENIED` /
+  “Permission denied on the service.” is treated as transient rather
+  than “invalid key”: it usually means a youtube.com-restricted
+  browser key could not be validated from a background request.
+  Requests now go through a page `XMLHttpRequest` first — visible in
+  the Network tab — with `GM_xmlhttpRequest` as a fallback.)
+- **Logging:** every console message from this script starts with
+  `[YEP]` (filter the console by `[YEP]`). On any error the script
+  logs the full explanation there — request URL with the API key
+  **redacted** (`key=***`), video ids, transport, HTTP status,
+  Google’s reason/message, a response snippet and a hint — and shows
+  one generic popup: *“YouTube Enhanced Playback: an error occurred.
+  Please open the browser console (F12) and look for the [YEP] log
+  messages for details.”* The popup is throttled to once a minute so
+  a flapping network cannot stack dialogs.
 
 ## Installation
 
@@ -241,8 +264,8 @@ For example, to start videos at 1× instead, set
   or retried, never throwing).
 - The speed choice is per-video and is not remembered across
   navigations or reloads.
-- The timecode is written on **pause** only (not continuously), by
-  design, to avoid URL churn while playing.
+- The timecode is written on **pause** (and on seek-while-paused)
+  only (not continuously), by design, to avoid URL churn while playing.
 
 ## License
 
@@ -252,6 +275,8 @@ No license file has been added to this repository yet.
 
 | Version | Notes |
 | --- | --- |
+| 1.0.14 | Unified `[YEP]` logging: every console message is prefixed, errors log full request/response detail (key redacted) with a plain-English hint, and any error shows the same generic “check the console” popup (throttled 60 s); seek-while-paused stamps `?t=`; speed-button click, `Shift+K` and Space-on-a-control no longer release the paused-load guard; title/init retry budgets fixed (were double-incremented, ~10 instead of 20) |
+| 1.0.13 | Original-title requests now use a page `XMLHttpRequest` first (like the original YoutubeAutotranslateCanceler, so youtube.com-restricted browser keys validate and the request shows in the Network tab), `GM_xmlhttpRequest` fallback with an explicit youtube.com Referer; `403 PERMISSION_DENIED` (“Permission denied on the service.”) is transient, not fatal — only `400` api-key-invalid / `401` latch the feature off |
 | 1.0.9 | Original-title restoration installed from the menu now also watches for later-rendered videos (observer installed on enable, and only once); titles/descriptions overwritten in place by YouTube are re-restored instead of being skipped behind a stale marker; clearing a title lock also clears channel/title state and the primary title lock records them, so an SPA relock can't inherit the previous video's channel; `init()` retry attempts now advance on both the no-video and no-controls paths, so retries terminate instead of looping forever |
 | 1.0.7 | `@run-at document-start` + immediate boot (no 1.5s post-load delay, raced autoplay less); deferred autoplay-block tick so YouTube's own play-button `play` event after a real click is honoured; `movie_player.setPlaybackRate` driven alongside the `playbackRate` property; title-retry chains from a previous navigation can no longer cancel the new video's lock; player-appearance safety net for late `<video>` elements; `getVideoId()` returns `''` off `/watch` so stale locks can't match a non-watch page |
 | 1.0.6 | Added `@updateURL`/`@downloadURL`; stale-retry generation guards; delayed-init no longer re-pauses an already-playing video; pause no longer stamps `t=0`/ended/stale-video times; non-watch SPA pages ignored; speed button restored after control-bar re-renders; invalid durations rejected; Ctrl/Cmd/Alt+`K` no longer releases the paused-load guard |

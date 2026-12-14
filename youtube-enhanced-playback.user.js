@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         YouTube Enhanced Playback
 // @namespace    YT_Ench_Play
-// @version      1.0.11
+// @version      1.0.14
 // @description  Enhance YouTube with timecode URL, 2x speed, improved title, paused load, and optional original-title restoration
 // @match        *://www.youtube.com/*
 // @run-at       document-start
@@ -14,6 +14,14 @@
 // @grant        GM.registerMenuCommand
 // @grant        GM_xmlhttpRequest
 // @connect      www.googleapis.com
+// NOTE: original-title requests use a PAGE XMLHttpRequest first
+// (like the original YoutubeAutotranslateCanceler), with
+// GM_xmlhttpRequest only as a fallback. A page XHR to
+// googleapis.com sends the youtube.com Referer/Origin, which is
+// exactly what a browser API key restricted to *.youtube.com
+// expects; Tampermonkey's background XHR sends neither, so such a
+// key is rejected with HTTP 403 "Permission denied on the
+// service."
 // ==/UserScript==
 
 (function () {
@@ -42,6 +50,122 @@
     const ANTI_TRANSLATE_API_MAX_IDS = 50; // videos.list accepts at most 50 ids
     const ANTI_TRANSLATE_CACHE_MAX = 100;
     const ANTI_TRANSLATE_SCAN_DEBOUNCE_MS = 350;
+
+    /* ---------------- Logging ----------------
+     * Every console message from this script goes through yepLog /
+     * yepWarn / yepError and starts with "[YEP] " — filter the
+     * console by "[YEP]" to see only this script. No bare
+     * console.* call may appear anywhere else in the file.
+     *
+     * alertError() is the single user-facing error popup: it always
+     * shows the SAME generic text ("check the console"); all actual
+     * detail lives in the [YEP] console line logged just before it.
+     * It is throttled (once per ERROR_ALERT_COOLDOWN_MS) so a flapping
+     * network cannot stack modal dialogs. */
+
+    const LOG_PREFIX = '[YEP] ';
+    const ERROR_ALERT_TEXT =
+        'YouTube Enhanced Playback: an error occurred.\n\n' +
+        'Please open the browser console (F12) and look for the [YEP] log messages ' +
+        'for details.';
+    const ERROR_ALERT_COOLDOWN_MS = 60_000;
+    let lastErrorAlertAt = 0;
+
+    function yepLog(...args) {
+        try { console.log(LOG_PREFIX, ...args); } catch (_) { /* console unavailable */ }
+    }
+
+    function yepWarn(...args) {
+        try { console.warn(LOG_PREFIX, ...args); } catch (_) { /* console unavailable */ }
+    }
+
+    function yepError(...args) {
+        try { console.error(LOG_PREFIX, ...args); } catch (_) { /* console unavailable */ }
+    }
+
+    // Generic popup for ANY error; the details are logged ([YEP])
+    // by the caller before/around this. Never put error specifics
+    // in the popup text itself.
+    function alertError() {
+        const now = Date.now();
+        if (now - lastErrorAlertAt < ERROR_ALERT_COOLDOWN_MS) return;
+        lastErrorAlertAt = now;
+        try { window.alert(ERROR_ALERT_TEXT); } catch (_) { /* alert blocked: the [YEP] log line still stands */ }
+    }
+
+    // One-line rendering of an unknown thrown value, for log lines.
+    function describeError(error) {
+        if (!error) return 'unknown error';
+        if (error instanceof Error) return `${error.name}: ${error.message}`;
+        return String(error);
+    }
+
+    // Explain an HTTP/API failure in plain terms (all without the key).
+    // Google's body is e.g. {"error":{...,"message":"API key not valid...",
+    // "status":"PERMISSION_DENIED"}} or errors[0].reason =
+    // 'apiKeyInvalid' | 'quotaExceeded' | 'userRateLimitExceeded'.
+    function explainApiError(status, bodyText) {
+        let reason = '';
+        let message = '';
+        try {
+            const data = JSON.parse(bodyText || '');
+            const err = data?.error || {};
+            reason = err.errors?.[0]?.reason || err.status || '';
+            message = err.message || '';
+        } catch (_) { /* non-JSON body: status + snippet below still help */ }
+        const snippet = String(bodyText || '').trim().slice(0, 200);
+        const hintByStatus = {
+            400: 'Bad request — most likely an invalid API key (Google says "API key not valid"). Re-enter the key from the Tampermonkey/Violentmonkey menu.',
+            401: 'Unauthorised — the API key was rejected. Re-enter it from the userscript-manager menu.',
+            403: 'Forbidden — Google reports PERMISSION_DENIED / ACCESS_DENIED ("Permission denied on the service."). This usually means the key\'s HTTP-referrer restriction could not be validated from this request (e.g. a background GM_xmlhttpRequest without a youtube.com Referer), OR the YouTube Data API v3 is not enabled for the key\'s project, OR the key\'s restrictions/APIs changed. The same key may work from a page request — check which transport was used in the request line above. It does NOT by itself prove the key is invalid.',
+            404: 'Not found — the videos endpoint or ids were not found.',
+            429: 'Rate limited / quota exceeded — wait and retry later; fetching pauses with backoff.',
+            500: 'Google server error — transient; fetching retries with backoff.',
+            502: 'Google bad gateway — transient; fetching retries with backoff.',
+            503: 'Google service unavailable — transient; fetching retries with backoff.',
+        };
+        const hint = hintByStatus[status] ||
+            (/quota/i.test(`${reason} ${message}`) ? 'Quota exceeded — fetching pauses with backoff and retries later.' :
+             'Unexpected status — see the response snippet; fetching retries with backoff.');
+        return {
+            summary: `HTTP ${status || 'error'}${reason ? ` (${reason})` : ''}${message ? `: ${message}` : ''}`,
+            hint,
+            snippet,
+        };
+    }
+
+    // Log a failed original-titles request in full: what was requested
+    // (key REDACTED), which transport, the status, Google's reason and
+    // message, a plain-English hint, and a response snippet.
+    function logApiRequestFailure({ url, transport, status, bodyText, error, context }) {
+        const parts = [
+            'Original-title request failed' + (context ? ` (${context})` : ''),
+            `transport=${transport}`,
+            `method=GET`,
+            `url=${redactApiKey(url)}`,
+            `videoIds=${extractApiIds(url)}`,
+        ];
+        if (error) {
+            parts.push(`error=${describeError(error)}`);
+        } else {
+            const { summary, hint, snippet } = explainApiError(status, bodyText);
+            parts.push(`response=${summary}`);
+            if (snippet) parts.push(`responseSnippet=${JSON.stringify(snippet)}`);
+            parts.push(`hint: ${hint}`);
+        }
+        yepError(parts.join(' | '));
+    }
+
+    // Video ids requested in an API URL, for log lines (ids are fine
+    // to log; the API key never is — see redactApiKey).
+    function extractApiIds(url) {
+        try {
+            const ids = new URL(url).searchParams.get('id') || '';
+            return ids ? ids.split(',').length + ' id(s): ' + ids : '(none)';
+        } catch (_) {
+            return '(unparseable url)';
+        }
+    }
 
     let antiTranslateSettingsLoaded = false;
     let antiTranslateSettingsPromise = null;
@@ -412,44 +536,41 @@
     // Google's body is e.g. {"error":{...,"message":"API key not valid...",
     // "status":"PERMISSION_DENIED"}} or errors[0].reason =
     // 'apiKeyInvalid' | 'quotaExceeded' | 'userRateLimitExceeded'.
+    // Backwards-compatible one-liner (used in log contexts that only
+    // need the short form); full explanation is explainApiError above.
     function describeApiError(status, bodyText) {
-        let detail = '';
-        try {
-            const data = JSON.parse(bodyText || '');
-            const err = data?.error || {};
-            const reason = err.errors?.[0]?.reason || err.status || '';
-            detail = [reason, err.message].filter(Boolean).join(': ');
-        } catch (_) { /* non-JSON body: status alone is enough */ }
-        return `HTTP ${status || 'error'}${detail ? ` (${detail})` : ''}`;
+        return explainApiError(status, bodyText).summary;
     }
 
-    function isFatalApiFailure(status) {
-        // 400/401/403: bad key, referer-restricted key, or API not
-        // enabled — retrying won't fix these until the key changes.
+    function isFatalApiFailure(status, bodyText) {
+        // 400 with an API-key-invalid body, or 401: bad key — retrying
+        // won't fix these until the key changes.
         // Everything else (429 quota, 5xx, network, timeout) is
         // transient and must NOT latch the feature off for the session.
-        return status === 400 || status === 401 || status === 403;
+        //
+        // 403 PERMISSION_DENIED ("Permission denied on the service.",
+        // reason=ACCESS_DENIED) is deliberately NOT fatal: Google
+        // returns it when a browser-API-key restriction cannot be
+        // validated from the request (no youtube.com Referer/Origin —
+        // e.g. a background GM_xmlhttpRequest), which says nothing
+        // about the key itself; the same key works from a page XHR.
+        // Treating it as fatal also produced the misleading
+        // "create an UNRESTRICTED key" alert for working keys.
+        if (status === 400) return /api[_ ]key/i.test(bodyText || '');
+        return status === 401;
     }
 
     function markAntiTranslateUnavailable(reason, { silent = false } = {}) {
         antiTranslateUnavailable = true;
-        console.warn(
-            '[YouTube Enhanced Playback] Original titles unavailable: ' + reason +
-            ' Check the key (unrestricted, YouTube Data API v3 enabled) via the' +
-            ' userscript-manager menu, then reload the page.'
+        yepError(
+            'Original titles unavailable: ' + reason +
+            ' The feature is disabled for this session. Check the key' +
+            ' (YouTube Data API v3 enabled) via the userscript-manager' +
+            ' menu, then reload the page.'
         );
         if (!silent && !antiTranslateFailureNotified) {
             antiTranslateFailureNotified = true;
-            try {
-                window.alert(
-                    'YouTube Enhanced Playback: original titles could not be loaded.\n\n' +
-                    reason + '\n\n' +
-                    'The key is likely invalid, referer-restricted, or the YouTube' +
-                    ' Data API v3 is not enabled for it. Create an UNRESTRICTED key,' +
-                    ' then re-enter it from the Tampermonkey/Violentmonkey menu.\n' +
-                    'Details are in the browser console (F12).'
-                );
-            } catch (_) { /* alert blocked: console line above still stands */ }
+            alertError();
         }
     }
 
@@ -459,9 +580,42 @@
         antiTranslateFailureCount += 1;
         const backoffMs = Math.min(30_000 * 2 ** (antiTranslateFailureCount - 1), 5 * 60_000);
         antiTranslateRetryAt = Date.now() + backoffMs;
-        console.warn(
-            `[YouTube Enhanced Playback] Original-title request failed; retrying in ${Math.round(backoffMs / 1000)}s.`
+        yepWarn(
+            `Original-title request failed; retrying in ${Math.round(backoffMs / 1000)}s ` +
+            `(consecutive failures: ${antiTranslateFailureCount}).`
         );
+        alertError();
+    }
+
+    // Page XHR first — exactly like the original
+    // YoutubeAutotranslateCanceler (AntiTranslate.user.js), whose
+    // `new XMLHttpRequest()` carries the youtube.com Referer/Origin
+    // that a browser API key restricted to *.youtube.com requires.
+    // A background GM_xmlhttpRequest sends neither header, so Google
+    // rejects a referer-restricted (but perfectly working) key with
+    // 403 "Permission denied on the service." (verified live: a
+    // missing/unvalidated key yields precisely that body, while a
+    // genuinely invalid key yields 400 "API key not valid."). Page
+    // XHR is also why the request shows up in the Network tab.
+    // googleapis.com allows CORS from youtube.com
+    // (Access-Control-Allow-Origin: https://www.youtube.com), so this
+    // is not blocked by the same-origin policy. GM_xmlhttpRequest is
+    // only a fallback (with an explicit youtube.com Referer, which
+    // managers pass through) if the page XHR throws synchronously.
+    function pageXmlHttpRequest(url, timeoutMs) {
+        return new Promise((resolve, reject) => {
+            try {
+                const xhr = new XMLHttpRequest();
+                xhr.open('GET', url, true);
+                xhr.timeout = timeoutMs || 15000;
+                xhr.onload = () => resolve({ status: xhr.status, responseText: xhr.responseText });
+                xhr.onerror = () => reject(new Error('XMLHttpRequest failed'));
+                xhr.ontimeout = () => reject(new Error('XMLHttpRequest timed out'));
+                xhr.send();
+            } catch (error) {
+                reject(error instanceof Error ? error : new Error(String(error)));
+            }
+        });
     }
 
     function gmXmlHttpRequest(details) {
@@ -492,6 +646,44 @@
         });
     }
 
+    // Never embed the API key in a URL we might log: redact ?key=...
+    function redactApiKey(url) {
+        return String(url || '').replace(/([?&]key=)[^&]*/i, '$1***');
+    }
+
+    async function requestOriginalSnippets(url, timeoutMs) {
+        try {
+            return await pageXmlHttpRequest(url, timeoutMs);
+        } catch (pageError) {
+            // Page XHR unavailable/blocked: fall back to the background
+            // request, explicitly carrying the page Referer a
+            // youtube.com-restricted browser key requires.
+            yepWarn(
+                'Page XMLHttpRequest failed (' + describeError(pageError) + '); ' +
+                'retrying via GM_xmlhttpRequest with a youtube.com Referer. ' +
+                `url=${redactApiKey(url)} | videoIds=${extractApiIds(url)}`
+            );
+            try {
+                return await gmXmlHttpRequest({
+                    method: 'GET',
+                    url,
+                    timeout: timeoutMs || 15000,
+                    headers: { Referer: 'https://www.youtube.com/' }
+                });
+            } catch (gmError) {
+                // Surface the GM error: it is the most informative one.
+                logApiRequestFailure({
+                    url,
+                    transport: 'page XHR then GM_xmlhttpRequest (both failed)',
+                    error: gmError,
+                    context: `page XHR also failed: ${describeError(pageError)}`,
+                });
+                alertError();
+                throw gmError;
+            }
+        }
+    }
+
     async function fetchOriginalSnippets(ids) {
         const uniqueIds = [...new Set(ids.filter(Boolean))];
         if (!uniqueIds.length || !isAntiTranslateActive()) return { ok: false, transient: false };
@@ -513,20 +705,38 @@
             let responseText = '';
             let status = 0;
             try {
-                const response = await gmXmlHttpRequest({ method: 'GET', url, timeout: 15000 });
+                const response = await requestOriginalSnippets(url, 15000);
                 responseText = typeof response?.responseText === 'string' ? response.responseText : '';
                 status = Number(response?.status) || 0;
                 if (status < 200 || status >= 300) {
-                    if (isFatalApiFailure(status)) {
+                    // Full request/response detail in the console
+                    // (key redacted); the popup itself stays generic.
+                    logApiRequestFailure({
+                        url,
+                        transport: 'page XHR',
+                        status,
+                        bodyText: responseText,
+                    });
+                    const fatal = isFatalApiFailure(status, responseText);
+                    if (fatal) {
                         markAntiTranslateUnavailable(
                             `YouTube Data API rejected the key (${describeApiError(status, responseText)}).`
                         );
                     } else {
                         noteTransientFailure();
                     }
-                    return { ok: false, transient: !isFatalApiFailure(status) };
+                    return { ok: false, transient: !fatal };
                 }
-            } catch (_) {
+            } catch (requestError) {
+                // Network/timeout (already logged in full by
+                // requestOriginalSnippets if both transports failed).
+                if (!antiTranslateUnavailable) {
+                    yepError(
+                        'Original-title request failed (network/transport): ' +
+                        describeError(requestError) +
+                        ` | url=${redactApiKey(url)} | videoIds=${extractApiIds(url)}`
+                    );
+                }
                 // Network/timeout/transient: back off and retry later
                 // instead of latching the feature off for the session.
                 noteTransientFailure();
@@ -538,6 +748,13 @@
             let data = null;
             try { data = JSON.parse(responseText); } catch (_) { data = null; }
             if (!data || data.kind !== 'youtube#videoListResponse' || !Array.isArray(data.items)) {
+                yepError(
+                    'Original-title request returned an unexpected response ' +
+                    `(HTTP ${status}): expected kind "youtube#videoListResponse" with an items array. ` +
+                    `url=${redactApiKey(url)} | videoIds=${extractApiIds(url)} | ` +
+                    `responseSnippet=${JSON.stringify(String(responseText || '').trim().slice(0, 200))}`
+                );
+                alertError();
                 noteTransientFailure();
                 return { ok: false, transient: true };
             }
@@ -562,6 +779,7 @@
                 if (!found.has(id)) rememberOriginalSnippet(id, null);
             }
         }
+        return { ok: true, transient: false };
     }
 
     // ---- restoring text on the page ----
@@ -764,7 +982,9 @@
         if (antiTranslateSettingsLoaded && !isAntiTranslateActive()) return;
         antiTranslateScanTimer = setTimeout(() => {
             antiTranslateScanTimer = null;
-            scanForOriginalTitles().catch(() => {});
+            scanForOriginalTitles().catch((scanError) => {
+                yepWarn('Original-title scan failed (continuing without it): ' + describeError(scanError));
+            });
         }, ANTI_TRANSLATE_SCAN_DEBOUNCE_MS);
     }
 
@@ -801,8 +1021,9 @@
                 restoreMainVideoTitleOnPage();
                 restoreMainVideoDescription();
             }
-        } catch (_) {
+        } catch (scanError) {
             // Fail soft: anti-translate must never break playback features.
+            yepWarn('Original-title scan failed (continuing without it): ' + describeError(scanError));
         } finally {
             antiTranslateScanInFlight = false;
             if (antiTranslateScanQueued) {
@@ -895,9 +1116,18 @@
         try {
             register.call(window.GM || null,
                 'YouTube Enhanced Playback: toggle original (untranslated) titles',
-                () => { toggleAntiTranslate().catch(() => {}); });
-        } catch (_) {
+                () => {
+                    toggleAntiTranslate().catch((menuError) => {
+                        yepError(
+                            'Failed to toggle original titles from the menu: ' +
+                            describeError(menuError)
+                        );
+                        alertError();
+                    });
+                });
+        } catch (menuError) {
             // Menu registration is best-effort only.
+            yepWarn('Could not register the original-titles menu command: ' + describeError(menuError));
         }
     }
 
@@ -969,9 +1199,11 @@
             button.type = 'button';
             button.addEventListener('click', (event) => {
                 event.stopPropagation();
-                // Clicking here is explicit interaction too; don't leave
-                // the paused-load guard armed against this video.
-                if (pausedLoadVideoId === getVideoId()) pausedLoadVideoId = null;
+                // Cycling speed is NOT a play press: like seek/settings
+                // clicks (TEST 17), it must not release the paused-load
+                // guard, or YouTube's next autoplay source-swap for this
+                // video would play through unchecked. The speed is still
+                // applied below, so the eventual user play runs at it.
                 speedIndex = (speedIndex + 1) % SPEEDS.length;
                 // Re-query: never capture a <video> node YouTube may replace.
                 applySpeed(document.querySelector('video'));
@@ -990,8 +1222,10 @@
 
     /* ---------------- Per-video listeners (added once) ---------------- */
 
-    function onPause(event) {
-        const video = event.currentTarget;
+    // Shared pause/seek timecode stamping. `video` is the element whose
+    // position to stamp; all guards live here so onPause and the
+    // paused-seek handler cannot drift apart.
+    function stampTimecode(video) {
         if (!video || !Number.isFinite(video.currentTime)) return;
         // Don't stamp t=0 (pause fired while a fresh source loads);
         // that would clobber a shared ?t= deep link.
@@ -1008,6 +1242,21 @@
         const url = new URL(window.location.href); // preserves v, list, hash, etc.
         url.searchParams.set('t', String(Math.floor(video.currentTime)));
         window.history.replaceState(null, '', url.toString());
+    }
+
+    function onPause(event) {
+        stampTimecode(event.currentTarget);
+    }
+
+    // Seeking while paused fires 'seeked' but no 'pause', so without
+    // this the copied URL keeps the pre-seek position even though the
+    // user is looking at the new frame. Only stamp when paused: while
+    // playing, the following pause stamps the then-current position,
+    // and stamping every seek would churn the URL mid-playback.
+    function onSeeked(event) {
+        const video = event.currentTarget;
+        if (!video || !video.paused) return;
+        stampTimecode(video);
     }
 
     function onAutoplayPlay(event) {
@@ -1073,6 +1322,10 @@
         if (event.key !== ' ' && event.key.toLowerCase() !== 'k') return;
         // Ctrl/Cmd/Alt+K are browser shortcuts, not a play press.
         if (event.ctrlKey || event.metaKey || event.altKey) return;
+        // Shift+K (capital 'K', e.g. a stray Shift key) is not the
+        // play shortcut either. Space has no shifted variant, so this
+        // only filters the 'K' key.
+        if (event.key === 'K') return;
 
         const target = event.target;
         // Duck-typed (not `instanceof`): at document-start the target
@@ -1088,6 +1341,15 @@
         // Space on the speed button activates the button, not play.
         if (target && typeof target.closest === 'function' &&
             target.closest('#' + BUTTON_ID)) return;
+        // Space/Enter-style activation on any focused control (seek
+        // slider, settings, fullscreen, ...) operates that control,
+        // not play. The speed button is already excluded above; this
+        // covers the rest of the control bar. Only Space is affected:
+        // 'K' is a global play shortcut even with a control focused,
+        // which is how YouTube itself treats it.
+        if (event.key === ' ' && target &&
+            typeof target.closest === 'function' &&
+            target.closest('.ytp-chrome-bottom, .ytp-right-controls')) return;
 
         pausedLoadVideoId = null;
         interactedVideoId = getVideoId();
@@ -1099,6 +1361,7 @@
         video.autoplay = false;
         video.dataset.ytBoundVideoId = getVideoId();
         video.addEventListener('pause', onPause);
+        video.addEventListener('seeked', onSeeked);
         video.addEventListener('play', onAutoplayPlay);
 
         // YouTube resets playbackRate to 1 when a new source loads
@@ -1158,7 +1421,8 @@
         const video = document.querySelector('video');
         if (!video) {
             if (attempt < INIT_MAX_ATTEMPTS) {
-                scheduleInitRetry(resetSpeed, attempt + 1, generation);
+                // scheduleInitRetry advances the attempt itself.
+                scheduleInitRetry(resetSpeed, attempt, generation);
             }
             return;
         }
@@ -1183,7 +1447,8 @@
 
         if (!ensureSpeedButton()) {
             if (attempt < INIT_MAX_ATTEMPTS) {
-                scheduleInitRetry(false, attempt + 1, generation);
+                // scheduleInitRetry advances the attempt itself.
+                scheduleInitRetry(false, attempt, generation);
             }
             return;
         }
@@ -1236,14 +1501,18 @@
             setupAntiTranslateObserver();
             queueAntiTranslateScan();
         }
-    }).catch(() => {});
+    }).catch((settingsError) => {
+        yepWarn('Could not load original-title settings: ' + describeError(settingsError));
+    });
     document.addEventListener('DOMContentLoaded', () => {
         loadAntiTranslateSettings().then(() => {
             if (isAntiTranslateActive()) {
                 setupAntiTranslateObserver();
                 queueAntiTranslateScan();
             }
-        }).catch(() => {});
+        }).catch((settingsError) => {
+            yepWarn('Could not load original-title settings: ' + describeError(settingsError));
+        });
     });
 
     // No setInterval(title) anymore — that polling caused the flicker.
