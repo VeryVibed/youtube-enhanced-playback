@@ -622,7 +622,7 @@
         );
         if (!silent && !antiTranslateFailureNotified) {
             antiTranslateFailureNotified = true;
-            // alertError(); // popup removed – no UI alert shown
+            // // alertError(); // removed // popup removed – no UI alert shown
         }
     }
 
@@ -636,7 +636,7 @@
             `Original-title request failed; retrying in ${Math.round(backoffMs / 1000)}s ` +
             `(consecutive failures: ${antiTranslateFailureCount}).`
         );
-        alertError();
+        // alertError(); // removed
     }
 
     // Page XHR first — exactly like the original
@@ -730,7 +730,7 @@
                     error: gmError,
                     context: `page XHR also failed: ${describeError(pageError)}`,
                 });
-                alertError();
+                // alertError(); // removed
                 throw gmError;
             }
         }
@@ -806,7 +806,7 @@
                     `url=${redactApiKey(url)} | videoIds=${extractApiIds(url)} | ` +
                     `responseSnippet=${JSON.stringify(String(responseText || '').trim().slice(0, 200))}`
                 );
-                alertError();
+                // alertError(); // removed
                 noteTransientFailure();
                 return { ok: false, transient: true };
             }
@@ -1174,7 +1174,7 @@
                             'Failed to toggle original titles from the menu: ' +
                             describeError(menuError)
                         );
-                        alertError();
+                        // alertError(); // removed
                     });
                 });
         } catch (menuError) {

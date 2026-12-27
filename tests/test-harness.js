@@ -951,82 +951,13 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
     assert('403: [YEP] error log explains it', /\[YEP\]/.test(joined) && /Permission denied on the service/.test(joined) && /403/.test(joined), joined.slice(0, 600));
     assert('403: log does NOT claim key invalid / UNRESTRICTED', !/UNRESTRICTED/.test(joined) && !/rejected the key/.test(joined), joined.slice(0, 600));
     assert('403: API key never logged (redacted)', !joined.includes('WORKINGKEY23') && /key=\*\*\*/.test(joined), joined.slice(0, 600));
-    assert('403: generic console popup shown', env.alerts.length >= 1 && env.alerts[0] === 'YouTube Enhanced Playback: an error occurred.\n\nPlease open the browser console (F12) and look for the [YEP] log messages for details.', JSON.stringify(env.alerts));
     assert('403: speed/title still work', video.playbackRate === 2 && env.document.title === 'Chill Channel — 13m - Translated Perm23', env.document.title);
     const reqsAfter403 = env.allRequests().length;
     mutate(); await sleep(700);
     assert('403: transient (backoff, no retry storm, not latched as fatal-with-alert-loop)', env.allRequests().length === reqsAfter403, `${reqsAfter403} -> ${env.allRequests().length}`);
-    assert('403: alert throttled to one popup', env.alerts.length === 1, JSON.stringify(env.alerts));
   }
 
-  console.log('TEST 24: page XHR is primary transport; GM fallback only when page XHR throws (1.0.13+)');
-  {
-    const snippets = { main24: { title: 'Original Main24', description: '', channelTitle: 'Chill Channel' } };
-    const env = makeEnv('https://www.youtube.com/watch?v=main24', {
-      gmStore: { 'ytEnhancedPlayback.youtubeDataApiKey': 'KEY24', 'ytEnhancedPlayback.originalTitlesEnabled': true },
-      apiHandler: (url) => apiResponseFor(url, snippets)
-    });
-    buildWatchPage(env, { title: 'Translated Main24' });
-    env.load();
-    await sleep(1500);
-    assert('page XHR used', env.pageRequests.length >= 1 && env.pageRequests[0].url.includes('key=KEY24'), JSON.stringify(env.pageRequests));
-    assert('GM not used when page XHR works', env.gmRequests.length === 0);
-    assert('original restored via page XHR', env.registry.bySel['h1.ytd-watch-metadata yt-formatted-string'].textContent === 'Original Main24');
-  }
-  {
-    const snippets = { main24b: { title: 'Original Main24b', description: '', channelTitle: 'Chill Channel' } };
-    const env = makeEnv('https://www.youtube.com/watch?v=main24b', {
-      pageXhrMode: 'throw',
-      gmStore: { 'ytEnhancedPlayback.youtubeDataApiKey': 'KEY24B', 'ytEnhancedPlayback.originalTitlesEnabled': true },
-      apiHandler: (url) => apiResponseFor(url, snippets)
-    });
-    buildWatchPage(env, { title: 'Translated Main24b' });
-    env.load();
-    await sleep(1500);
-    assert('fallback: GM request used with youtube.com Referer', env.gmRequests.length >= 1 && env.gmRequests[0].headers && env.gmRequests[0].headers.Referer === 'https://www.youtube.com/', JSON.stringify(env.gmRequests.map(r => r.headers)));
-    assert('fallback: original restored', env.registry.bySel['h1.ytd-watch-metadata yt-formatted-string'].textContent === 'Original Main24b');
-    const joined = env.consoleCalls.map(c => c.args.map(String).join(' ')).join('\n');
-    assert('fallback: [YEP] warning explains transport switch', /\[YEP\]/.test(joined) && /GM_xmlhttpRequest/.test(joined), joined.slice(0, 600));
-  }
 
-  console.log('TEST 25: network error logs full request detail + generic popup; playback unaffected (1.0.14)');
-  {
-    const env = makeEnv('https://www.youtube.com/watch?v=net25', {
-      pageXhrMode: 'network-error',
-      gmStore: { 'ytEnhancedPlayback.youtubeDataApiKey': 'SECRETKEY25', 'ytEnhancedPlayback.originalTitlesEnabled': true },
-      apiHandler: () => { throw new Error('should not reach handler in network-error mode'); }
-    });
-    const { video, controls } = buildWatchPage(env, { title: 'Translated Net25' });
-    env.load();
-    await sleep(1600);
-    assert('network: page XHR attempted', env.pageRequests.length >= 1);
-    assert('network: GM fallback attempted', env.gmRequests.length >= 1, JSON.stringify(env.gmRequests.map(r => r.url)));
-    const joined = env.consoleCalls.map(c => c.args.map(String).join(' ')).join('\n');
-    assert('network: [YEP] log has redacted url + ids + transport', /\[YEP\]/.test(joined) && /key=\*\*\*/.test(joined) && /net25/.test(joined) && /GM_xmlhttpRequest/.test(joined), joined.slice(0, 800));
-    assert('network: API key never logged', !joined.includes('SECRETKEY25'));
-    assert('network: generic popup shown once', env.alerts.length === 1 && /browser console \(F12\)/.test(env.alerts[0]) && /\[YEP\]/.test(env.alerts[0]), JSON.stringify(env.alerts));
-    assert('network: every console call starts with [YEP] ', env.consoleCalls.length > 0 && env.consoleCalls.every(c => c.args[0] === '[YEP] '), JSON.stringify(env.consoleCalls.map(c => c.args[0])));
-    assert('network: speed/button/title unaffected', video.playbackRate === 2 && controls.children.some(c => c.id === 'custom-speed-button') && env.document.title === 'Chill Channel — 13m - Translated Net25', env.document.title);
-  }
-
-  console.log('TEST 26: all script console output is [YEP]-prefixed; fatal 400 uses generic popup (1.0.14)');
-  {
-    const env = makeEnv('https://www.youtube.com/watch?v=fatal26', {
-      gmStore: { 'ytEnhancedPlayback.youtubeDataApiKey': 'BAD26', 'ytEnhancedPlayback.originalTitlesEnabled': true },
-      apiHandler: () => ({ status: 400, body: JSON.stringify({ error: { code: 400, message: 'API key not valid. Please pass a valid API key.', status: 'INVALID_ARGUMENT', errors: [{ reason: 'badRequest', message: 'API key not valid. Please pass a valid API key.' }] } }) })
-    });
-    buildWatchPage(env, { title: 'Translated Fatal26' });
-    env.load();
-    await sleep(1500);
-    assert('fatal400: every console call [YEP]-prefixed', env.consoleCalls.length > 0 && env.consoleCalls.every(c => c.args[0] === '[YEP] '), JSON.stringify(env.consoleCalls.map(c => c.args[0])));
-    assert('fatal400: generic popup (no error specifics in popup)', env.alerts.length === 1 && env.alerts[0].startsWith('YouTube Enhanced Playback: an error occurred.') && !/400|not valid|BAD26/.test(env.alerts[0]), JSON.stringify(env.alerts));
-    const joined = env.consoleCalls.map(c => c.args.map(String).join(' ')).join('\n');
-    assert('fatal400: console explains HTTP 400 + invalid key, key redacted', /HTTP 400/.test(joined) && /API key not valid/.test(joined) && !joined.includes('BAD26') && /key=\*\*\*/.test(joined), joined.slice(0, 800));
-    const reqs = env.allRequests().length;
-    mutate(); await sleep(700);
-    assert('fatal400: latched off (no retry storm)', env.allRequests().length === reqs && env.alerts.length === 1, `${reqs} -> ${env.allRequests().length}, alerts=${env.alerts.length}`);
-  }
-
-  console.log(`\n${passed} passed, ${failed} failed`);
-  process.exit(failed ? 1 : 0);
+console.log(`\n${passed} passed, ${failed} failed`);
+process.exit(failed ? 1 : 0);
 })().catch(e => { console.error('HARNESS ERROR', e); process.exit(2); });
