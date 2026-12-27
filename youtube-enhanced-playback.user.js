@@ -241,6 +241,7 @@
 
     // Videos load paused until the user explicitly plays them.
     let pausedLoadVideoId = null;
+    let userInteracted = false;
     // Video the user already pressed play on, so a delayed init()
     // does not re-pause playback they explicitly started.
     let interactedVideoId = null;
@@ -1321,6 +1322,7 @@
     }
 
     function onAutoplayPlay(event) {
+        if (userInteracted) return;
         const video = event.currentTarget;
         if (pausedLoadVideoId && getVideoId() === pausedLoadVideoId) {
             // Block YouTube's autoplay call. A real user click clears
@@ -1375,6 +1377,7 @@
         if (isPlayControlElement(el)) {
             pausedLoadVideoId = null;
             interactedVideoId = getVideoId();
+            userInteracted = true;
             // After releasing the guard, try to play the video if ready.
             const video = document.querySelector('video');
             if (video) {
@@ -1427,6 +1430,7 @@
 
         pausedLoadVideoId = null;
         interactedVideoId = getVideoId();
+        userInteracted = true;
     }
 
     function ensureVideoListeners(video) {
@@ -1631,7 +1635,7 @@
         ensureVideoListeners(video);
 
         video.autoplay = false;
-        if (pausedLoadVideoId === getVideoId()) {
+        if (!userInteracted && pausedLoadVideoId === getVideoId()) {
             video.autoplay = false;
             video.pause();
         }
