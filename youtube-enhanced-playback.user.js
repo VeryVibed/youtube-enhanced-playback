@@ -1375,6 +1375,7 @@
         // for the current video. document-start + capture-phase: the
         // new video's paused-load decision depends on this having run.
         if (isPlayControlElement(el)) {
+            if (event && typeof event.preventDefault === "function") event.preventDefault();
             pausedLoadVideoId = null;
             interactedVideoId = getVideoId();
             userInteracted = true;
