@@ -1292,6 +1292,15 @@
             video.dataset.ytBoundVideoId !== getVideoId()) return;
 
         const url = new URL(window.location.href); // preserves v, list, hash, etc.
+        const duration = video.duration;
+        const lower = Number.isFinite(duration) && duration > 0 ? duration * 0.1 : 0;
+        const upper = Number.isFinite(duration) && duration > 0 ? duration * 0.9 : Infinity;
+        // Exclude first 10% and last 10% of video from timecode stamping.
+        if (duration > 0 && (video.currentTime <= lower || video.currentTime >= upper)) {
+            url.searchParams.delete('t');
+            window.history.replaceState(null, '', url.toString());
+            return;
+        }
         url.searchParams.set('t', String(Math.floor(video.currentTime)));
         window.history.replaceState(null, '', url.toString());
     }
@@ -1366,6 +1375,19 @@
         if (isPlayControlElement(el)) {
             pausedLoadVideoId = null;
             interactedVideoId = getVideoId();
+            // After releasing the guard, try to play the video if ready.
+            const video = document.querySelector('video');
+            if (video) {
+                video.autoplay = false;
+                try { video.play().catch(() => {/* ignore */}); } catch (_) {/* ignore */};
+                // Also attempt to play via the YouTube player API.
+                const player = document.getElementById('movie_player');
+                if (player) {
+                    try {
+                        player.contentWindow.postMessage('{"event":"command","func":"playVideo","args":""}', '*');
+                    } catch (_) {/* ignore */}
+                }
+            }
         }
     }
 
@@ -1608,6 +1630,7 @@
         applySpeed(video);
         ensureVideoListeners(video);
 
+        video.autoplay = false;
         if (pausedLoadVideoId === getVideoId()) {
             video.autoplay = false;
             video.pause();
