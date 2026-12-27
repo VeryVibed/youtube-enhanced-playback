@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         YouTube Enhanced Playback
 // @namespace    YT_Ench_Play
-// @version      1.0.14
+// @version      1.0.15
 // @description  Enhance YouTube with timecode URL, 2x speed, improved title, paused load, and optional original-title restoration
 // @match        *://www.youtube.com/*
 // @run-at       document-start

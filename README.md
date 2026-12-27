@@ -7,7 +7,7 @@ a shareable timecode URL, and optional restoration of original
 YouTube's own UI beyond adding one small button to the player controls.
 
 - **File:** [`youtube-enhanced-playback.user.js`](youtube-enhanced-playback.user.js)
-- **Version:** 1.0.14
+- **Version:** 1.0.15
 - **Runs on:** `*://www.youtube.com/*` (document-start), but only acts
   on `/watch?v=…` pages; all per-video state is cleared when you
   navigate away (Shorts, Home, …)
@@ -276,6 +276,7 @@ No license file has been added to this repository yet.
 | Version | Notes |
 | --- | --- |
 | 1.0.14 | Unified `[YEP]` logging: every console message is prefixed, errors log full request/response detail (key redacted) with a plain-English hint, and any error shows the same generic “check the console” popup (throttled 60 s); seek-while-paused stamps `?t=`; speed-button click, `Shift+K` and Space-on-a-control no longer release the paused-load guard; title/init retry budgets fixed (were double-incremented, ~10 instead of 20) |
+| 1.0.15 | Timecode stamping excludes first 10% and last 10% of video duration; on guard release, attempts to play the video if ready; `video.autoplay = false` set proactively; commit 1f23bb3 "initial" playback fix and related improvements |
 | 1.0.13 | Original-title requests now use a page `XMLHttpRequest` first (like the original YoutubeAutotranslateCanceler, so youtube.com-restricted browser keys validate and the request shows in the Network tab), `GM_xmlhttpRequest` fallback with an explicit youtube.com Referer; `403 PERMISSION_DENIED` (“Permission denied on the service.”) is transient, not fatal — only `400` api-key-invalid / `401` latch the feature off |
 | 1.0.9 | Original-title restoration installed from the menu now also watches for later-rendered videos (observer installed on enable, and only once); titles/descriptions overwritten in place by YouTube are re-restored instead of being skipped behind a stale marker; clearing a title lock also clears channel/title state and the primary title lock records them, so an SPA relock can't inherit the previous video's channel; `init()` retry attempts now advance on both the no-video and no-controls paths, so retries terminate instead of looping forever |
 | 1.0.7 | `@run-at document-start` + immediate boot (no 1.5s post-load delay, raced autoplay less); deferred autoplay-block tick so YouTube's own play-button `play` event after a real click is honoured; `movie_player.setPlaybackRate` driven alongside the `playbackRate` property; title-retry chains from a previous navigation can no longer cancel the new video's lock; player-appearance safety net for late `<video>` elements; `getVideoId()` returns `''` off `/watch` so stale locks can't match a non-watch page |
