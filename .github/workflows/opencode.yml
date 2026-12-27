@@ -1,0 +1,39 @@
+# OpenCode GitHub Actions entegrasyonu (OpenCode V2)
+# Kurulum:
+#   1. GitHub repo -> Settings -> Secrets and variables -> Actions
+#      -> New repository secret: ANTHROPIC_API_KEY (kullandığın sağlayıcının anahtarı)
+#   2. model değerini kendi modelinle değiştir (ornek: opencode models)
+#   3. Commit + push -> GitHub'da Actions sekmesi -> OpenCode -> Run workflow
+name: OpenCode
+
+on:
+  workflow_dispatch:
+    inputs:
+      prompt:
+        description: "OpenCode ne yapsın?"
+        required: true
+        type: string
+
+jobs:
+  opencode:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Git kimliği
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: OpenCode kur
+        run: npm install --global @opencode/cli
+
+      - name: OpenCode çalıştır
+        run: opencode run --standalone --auto --model anthropic/claude-sonnet-5-5 "$PROMPT"
+        env:
+          PROMPT: ${{ inputs.prompt }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
