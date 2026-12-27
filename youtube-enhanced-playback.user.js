@@ -83,14 +83,9 @@
         try { console.error(LOG_PREFIX, ...args); } catch (_) { /* console unavailable */ }
     }
 
-    // Generic popup for ANY error; the details are logged ([YEP])
-    // by the caller before/around this. Never put error specifics
-    // in the popup text itself.
+    // Generic popup for ANY error; disabled – no UI alert shown.
     function alertError() {
-        const now = Date.now();
-        if (now - lastErrorAlertAt < ERROR_ALERT_COOLDOWN_MS) return;
-        lastErrorAlertAt = now;
-        try { window.alert(ERROR_ALERT_TEXT); } catch (_) { /* alert blocked: the [YEP] log line still stands */ }
+        // previously showed a generic error popup; now a no‑op.
     }
 
     // One-line rendering of an unknown thrown value, for log lines.
@@ -167,11 +162,61 @@
         }
     }
 
+    function antiTranslateFetch(cb) {
+        const now = Date.now();
+
+        // 1️⃣  If another tab is currently fetching, queue this one.
+        if (antiTranslateGlobalLock) {
+            antiTranslateFetchQueue = antiTranslateFetchQueue || [];
+            antiTranslateFetchQueue.push(cb);
+            yepLog('[antiTranslate] request queued (another tab is fetching)');
+            return;
+        }
+
+        // 2️⃣  Enforce minimum interval since the last request.
+        const elapsed = now - antiTranslateLastTs;
+        if (elapsed < ANTI_TRANSLATE_MIN_INTERVAL) {
+            const wait = ANTI_TRANSLATE_MIN_INTERVAL - elapsed;
+            yepLog('[antiTranslate] throttling: waiting ' + wait + ' ms');
+            antiTranslateGlobalLock = true; // hold the lock while we wait
+            setTimeout(() => {
+                antiTranslateGlobalLock = false;
+                // after the wait we fall through to the actual request
+                antiTranslateLastTs = Date.now();
+                cb();
+            }, wait);
+            return;
+        }
+
+        // 3️⃣  Normal path – claim the lock, run the callback, release it.
+        antiTranslateGlobalLock = true;
+        antiTranslateLastTs = Date.now();
+
+        try {
+            cb(); // the real request (GM_xmlhttpRequest or page XHR)
+        } finally {
+            antiTranslateGlobalLock = false;
+
+            // 4️⃣  Process queued request (if any) immediately after we release.
+            if (antiTranslateFetchQueue.length) {
+                const next = antiTranslateFetchQueue.shift();
+                antiTranslateGlobalLock = true; // lock for the next queued call
+                antiTranslateLastTs = Date.now(); // keep timestamp consistent
+                next();
+            }
+        }
+    }
+
     let antiTranslateSettingsLoaded = false;
     let antiTranslateSettingsPromise = null;
     let antiTranslateEnabled = false;
     let antiTranslateApiKey = '';
     let antiTranslateUnavailable = false; // set after a FATAL request failure (this session)
+    let antiTranslateErrorTimeout = 0; // timeout ID for the 10‑minute re‑enable
+    let antiTranslateGlobalLock = false;
+    let antiTranslateFetchQueue = [];
+    let antiTranslateLastTs = 0;
+    const ANTI_TRANSLATE_MIN_INTERVAL = 1000; // ms – minimum interval between any two API calls across all tabs
     let antiTranslateRetryAt = 0; // next allowed fetch after a transient failure
     let antiTranslateFailureCount = 0; // consecutive transient failures (backoff)
     let antiTranslateFailureNotified = false; // already told the user this session
@@ -562,6 +607,13 @@
 
     function markAntiTranslateUnavailable(reason, { silent = false } = {}) {
         antiTranslateUnavailable = true;
+        // Schedule re‑enable after 10 minutes (600 000 ms) unless a new error occurs sooner.
+        clearTimeout(antiTranslateErrorTimeout);
+        antiTranslateErrorTimeout = setTimeout(() => {
+            antiTranslateUnavailable = false;
+            antiTranslateErrorTimeout = 0;
+            yepWarn('Original titles re‑enabled after 10‑minute timeout.');
+        }, 600_000);
         yepError(
             'Original titles unavailable: ' + reason +
             ' The feature is disabled for this session. Check the key' +
@@ -570,7 +622,7 @@
         );
         if (!silent && !antiTranslateFailureNotified) {
             antiTranslateFailureNotified = true;
-            alertError();
+            // alertError(); // popup removed – no UI alert shown
         }
     }
 
