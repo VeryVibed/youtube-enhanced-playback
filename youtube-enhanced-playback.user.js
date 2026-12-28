@@ -1458,6 +1458,10 @@
             // re-tag so onPause validates against the new video id.
             currentVideo.dataset.ytBoundVideoId = getVideoId();
 
+            // Unless the user has explicitly interacted, do not pause after
+            // loadedmetadata (e.g. after SPA source swap). Respect the
+            // user's play intention.
+            if (userInteracted) return;
             if (pausedLoadVideoId && getVideoId() === pausedLoadVideoId) {
                 currentVideo.autoplay = false;
                 currentVideo.pause();
