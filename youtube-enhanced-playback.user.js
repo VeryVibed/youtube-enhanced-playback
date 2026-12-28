@@ -1322,8 +1322,14 @@
     }
 
     function onAutoplayPlay(event) {
+        // If the user has explicitly interacted (clicked play or pressed
+        // Space/'K'), honour that and do NOT block/pause the video.
         if (userInteracted) return;
         const video = event.currentTarget;
+        // Additionally, if the user just interacted with this specific
+        // video ID, do not block – they may have clicked play during
+        // the startup window and the delayed init must not re-pause.
+        if (interactedVideoId && getVideoId() === interactedVideoId) return;
         if (pausedLoadVideoId && getVideoId() === pausedLoadVideoId) {
             // Block YouTube's autoplay call. A real user click clears
             // this flag first (see listeners registered below), and

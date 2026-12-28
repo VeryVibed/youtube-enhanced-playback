@@ -1,0 +1,40 @@
+sequenceDiagram
+    autonumber
+    participant U as User
+    participant M as GM storage / menu command
+    participant S as Script (settings + scan)
+    participant D as YouTube DOM
+    participant X as Page XMLHttpRequest
+    participant G as GM_xmlhttpRequest
+    participant A as YouTube Data API v3
+
+    U->>M: click "toggle original (untranslated) titles"
+    M->>S: toggleAntiTranslate() (1153-1163)
+    alt enabled, or no stored key
+        S->>U: window.prompt for API key (1109-1127)
+        U-->>S: key or empty
+        S->>M: persist key + enabled flag (or delete key on empty) (1128-1146)
+    else disabled with stored key
+        S->>S: setAntiTranslateEnabled(true) (1155-1158)
+    end
+    S->>D: setupAntiTranslateObserver + queueAntiTranslateScan (1104-1105, 1145-1146)
+    D->>S: DOM mutation -> queueAntiTranslateScan -> 350 ms timer (1033-1042, 1089-1095)
+    S->>S: scanForOriginalTitles: collect watch + link video ids (1044-1068)
+    S->>S: fetchOriginalSnippets: drop cached ids, batch <= 50 (740-752)
+    loop each batch
+        S->>X: GET videos?part=snippet&id=...&key=... timeout 15 s (658-672, 761)
+        alt page XHR rejects
+            S->>G: fallback GET with Referer https://www.youtube.com/ (707-738)
+            G->>A: HTTPS GET
+        else page XHR resolves
+            X->>A: HTTPS GET
+        end
+        A-->>S: status + responseText
+        alt non-2xx status
+            S->>S: log redacted; fatal (400 api key / 401) -> unavailable 600 s; else backoff 30 s..5 min (591-641, 773-781)
+        else valid JSON youtube#videoListResponse
+            S->>S: cache snippets; cache null for ids missing from response (817-833)
+        end
+    end
+    S->>D: applyOriginalTexts: textContent restore + dataset markers (1020-1026)
+    S->>D: relockTitleWithOriginal + main title/description restore (1072-1075)

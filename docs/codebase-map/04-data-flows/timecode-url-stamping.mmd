@@ -1,0 +1,15 @@
+flowchart TD
+    A["video 'pause' event"] --> S["onPause -> stampTimecode(video)"]
+    B["video 'seeked' event"] --> C{"video.paused?"}
+    C -- no --> X["return: no URL change"]
+    C -- yes --> S
+    S --> G1{"video exists and currentTime finite?"}
+    G1 -- no --> X
+    G1 -- yes --> G2{"currentTime >= 1?"}
+    G2 -- no --> X
+    G2 -- yes --> G3{"video.ended, not /watch, or boundVideoId mismatch?"}
+    G3 -- yes --> X
+    G3 -- no --> U["new URL(location.href)"]
+    U --> G4{"duration > 0 and (currentTime <= 10% or >= 90%)?"}
+    G4 -- yes --> D["delete t param; history.replaceState; return"]
+    G4 -- no --> E["t = floor(currentTime); history.replaceState"]

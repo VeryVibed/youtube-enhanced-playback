@@ -1,0 +1,45 @@
+flowchart TB
+  subgraph Browser["Browser — youtube.com watch page"]
+    subgraph Script["youtube-enhanced-playback.user.js (IIFE, document-start)"]
+      Boot["Boot & SPA controller<br/>init / debouncedInit"]
+      Speed["Speed control<br/>speedIndex / applySpeed / button"]
+      Pause["Paused-load guard<br/>pausedLoadVideoId / capture listeners"]
+      Title["Title locker<br/>tryLockTitle / head observer"]
+      Timecode["Timecode stamper<br/>stampTimecode"]
+      Orig["Original-title enricher<br/>scan / fetch / restore"]
+      Log["[YEP] logging"]
+    end
+    YTDOM["YouTube watch page DOM & player"]
+    Hist["history.replaceState"]
+    XHR["Page XMLHttpRequest"]
+  end
+
+  subgraph Mgr["Userscript manager sandbox"]
+    GMStore[("GM storage<br/>API key + enabled flag")]
+    GMXhr(["GM_xmlhttpRequest"])
+    Menu["GM menu command"]
+  end
+
+  API(["www.googleapis.com<br/>YouTube Data API v3"])
+
+  YTDOM -->|"yt-navigate-finish / DOM mutations"| Boot
+  Boot -->|"await video, controls"| Speed
+  Boot -->|"pause, bind listeners"| Pause
+  Boot -->|"lock tab title"| Title
+  Boot -->|"queue scan"| Orig
+  Speed -->|"playbackRate, defaultPlaybackRate, setPlaybackRate"| YTDOM
+  YTDOM -->|"play event"| Pause
+  YTDOM -->|"capture pointerdown / keydown"| Pause
+  YTDOM -->|"pause / seeked events"| Timecode
+  Timecode -->|"replaceState ?t="| Hist
+  Title -->|"document.title"| YTDOM
+  Orig -->|"textContent restore, dataset markers"| YTDOM
+  Orig <-->|"getValue / setValue / deleteValue"| GMStore
+  Menu -->|"toggle command"| Orig
+  Orig -->|"primary transport"| XHR
+  Orig -.->|"fallback transport"| GMXhr
+  XHR -->|"HTTPS GET videos.list"| API
+  GMXhr -->|"HTTPS GET fallback with Referer"| API
+  API -->|"JSON snippets / error status"| Orig
+  Orig --> Log
+  Boot --> Log

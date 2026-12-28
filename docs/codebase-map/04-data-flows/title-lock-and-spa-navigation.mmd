@@ -1,0 +1,21 @@
+sequenceDiagram
+    autonumber
+    participant I as init() / safety net
+    participant T as tryLockTitle()
+    participant D as YouTube DOM
+    participant O as head MutationObserver
+    I->>T: tryLockTitle(videoId, 0) (1535, 1646)
+    T->>T: clear timer; bail if generation or videoId stale (392-395)
+    T->>D: getChannelName(); getOriginalVideoTitle(videoId) || getVideoTitle() (402-407)
+    T->>D: duration text / video.duration -> convertToMinutes (409-416)
+    alt channel, title or minutes (when not live) missing
+        T-->>T: retry in 500 ms while attempt < 20 (426-431, 384-389)
+    else data present
+        T->>T: build candidate; require 2 identical reads -> pendingChecks >= 2 (433-450)
+        T->>D: document.title = candidate; store locked fields (452-458)
+    end
+    D->>O: head mutation (YouTube overwrites title)
+    O->>D: applyLockedTitle() if lockedVideoId === getVideoId() (358-370)
+    D->>I: yt-navigate-finish
+    I->>I: debounce 300 ms: bumpAntiTranslateGeneration, clear or invalidate old title chain, init(true, 0) (1542-1553)
+    I->>T: tryLockTitle(newVideoId, 0)

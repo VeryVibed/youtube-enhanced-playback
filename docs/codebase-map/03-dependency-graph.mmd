@@ -1,0 +1,61 @@
+flowchart TB
+  subgraph Root["youtube-enhanced-playback/ (repo root)"]
+    US["youtube-enhanced-playback.user.js"]
+    README["README.md"]
+    PKG["package.json"]
+  end
+
+  subgraph TestsDir["tests/"]
+    TH["test-harness.js"]
+  end
+
+  subgraph Workflows[".github/workflows/"]
+    WF["opencode.yml"]
+  end
+
+  subgraph Internal["Inside userscript IIFE (function groups)"]
+    Init["Init & SPA<br/>1466-1652"]
+    Title["Title locker<br/>317-459"]
+    Guard["Paused-load & timecode<br/>1276-1464"]
+    Speed["Speed button<br/>1187-1274"]
+    Orig["Original-title enricher<br/>461-1185"]
+    Helpers["Helpers + logging<br/>54-315"]
+    ATF["antiTranslateFetch (dead)<br/>165-208"]
+  end
+
+  YTDOM(["YouTube DOM & player"])
+  GM(["Userscript manager GM.*"])
+  API(["YouTube Data API v3"])
+  CLI(["@opencode/cli via npm"])
+  LLM(["Anthropic API<br/>claude-sonnet-5-5"])
+  Log["[YEP] console logging"]
+
+  TH -->|"fs.readFileSync"| US
+  TH -->|"vm.runInContext"| US
+  PKG -.->|"scripts.test: node tests/test-harness.js"| TH
+  PKG -.->|"scripts.check: node --check"| US
+  README -.->|"documents current behaviour (1.0.17)"| US
+  WF -.->|"npm install -g"| CLI
+  WF -.->|"opencode run --model"| LLM
+
+  Init --> Title
+  Init --> Guard
+  Init --> Speed
+  Init --> Orig
+  Init --> Helpers
+  Title --> Helpers
+  Guard --> Helpers
+  Speed --> Helpers
+  Orig --> Helpers
+  Orig --> Title
+  Orig -.->|"never called"| ATF
+  Speed --> YTDOM
+  Guard --> YTDOM
+  Title --> YTDOM
+  Orig --> YTDOM
+  Orig -->|"GM storage + menu"| GM
+  Orig -->|"HTTPS GET (enabled only)"| API
+  Helpers --> Log
+
+  classDef unwired stroke-dasharray: 5 5,stroke:#999,color:#999;
+  class ATF unwired;
