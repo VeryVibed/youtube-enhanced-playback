@@ -1322,16 +1322,28 @@
     }
 
     function onAutoplayPlay(event) {
+        yepLog('[onAutoplayPlay] entered', { userInteracted, interactedVideoId, getVideoId(), pausedLoadVideoId });
         // If the user has explicitly interacted (clicked play or pressed
         // Space/'K'), honour that and do NOT block/pause the video.
-        if (userInteracted) return;
+        if (userInteracted) {
+            yepLog('[onAutoplayPlay] returning early: userInteracted=true');
+            return;
+        }
         const video = event.currentTarget;
+        yepLog('[onAutoplayPlay] userInteracted=false, checking interactedVideoId');
         // Additionally, if the user just interacted with this specific
         // video ID, do not block – they may have clicked play during
         // the startup window and the delayed init must not re-pause.
-        if (interactedVideoId && getVideoId() === interactedVideoId) return;
+        if (interactedVideoId && getVideoId() === interactedVideoId) {
+            yepLog('[onAutoplayPlay] returning early: interactedVideoId matches');
+            return;
+        }
         // If pausedLoadVideoId is null or mismatched, there's nothing to pause
-        if (!pausedLoadVideoId || getVideoId() !== pausedLoadVideoId) return;
+        if (!pausedLoadVideoId || getVideoId() !== pausedLoadVideoId) {
+            yepLog('[onAutoplayPlay] returning early: pausedLoadVideoId null or mismatched');
+            return;
+        }
+        yepLog('[onAutoplayPlay] proceeding to pause video');
         // Block YouTube's autoplay call. A real user click clears
         // this flag first (see listeners registered below), and
         // YouTube sometimes fires 'play' from its own
@@ -1340,8 +1352,12 @@
         // interacted in between, the play is honoured.
         const guardFor = pausedLoadVideoId;
         setTimeout(() => {
+            yepLog('[onAutoplayPlay setTimeout] guardFor=' + guardFor + ', pausedLoadVideoId=' + pausedLoadVideoId + ', getVideoId=' + getVideoId());
             if (guardFor === pausedLoadVideoId && getVideoId() === pausedLoadVideoId) {
+                yepLog('[onAutoplayPlay setTimeout] pausing video');
                 video.pause();
+            } else {
+                yepLog('[onAutoplayPlay setTimeout] NOT pausing: guards mismatched');
             }
         }, 0);
     }
@@ -1378,6 +1394,7 @@
 
     function clearPausedLoadOnUserPlay(event) {
         const el = event.target;
+        yepLog('[clearPausedLoadOnUserPlay] entered', { el, isPlayControlElement: el ? !!el.closest(USER_PLAY_SELECTOR) : false });
         // Duck-type instead of `instanceof Element`: at
         // document-start the sandbox/window may belong to a realm
         // where this test is false for real DOM nodes.
@@ -1387,23 +1404,29 @@
         // for the current video. document-start + capture-phase: the
         // new video's paused-load decision depends on this having run.
         if (isPlayControlElement(el)) {
+            yepLog('[clearPausedLoadOnUserPlay] is play control, releasing guard');
             if (event && typeof event.preventDefault === "function") event.preventDefault();
             pausedLoadVideoId = null;
             interactedVideoId = getVideoId();
             userInteracted = true;
+            yepLog('[clearPausedLoadOnUserPlay] set: pausedLoadVideoId=null, interactedVideoId=' + interactedVideoId + ', userInteracted=true');
             // After releasing the guard, try to play the video if ready.
             const video = document.querySelector('video');
             if (video) {
+                yepLog('[clearPausedLoadOnUserPlay] attempting video.play()');
                 video.autoplay = false;
                 try { video.play().catch(() => {/* ignore */}); } catch (_) {/* ignore */};
                 // Also attempt to play via the YouTube player API.
                 const player = document.getElementById('movie_player');
                 if (player) {
+                    yepLog('[clearPausedLoadOnUserPlay] attempting movie_player postMessage');
                     try {
                         player.contentWindow.postMessage('{"event":"command","func":"playVideo","args":""}', '*');
                     } catch (_) {/* ignore */}
                 }
             }
+        } else {
+            yepLog('[clearPausedLoadOnUserPlay] NOT a play control element, skipping');
         }
     }
 
@@ -1441,6 +1464,7 @@
             typeof target.closest === 'function' &&
             target.closest('.ytp-chrome-bottom, .ytp-right-controls')) return;
 
+        yepLog('[clearPausedLoadOnUserKey] releasing guard');
         pausedLoadVideoId = null;
         interactedVideoId = getVideoId();
         userInteracted = true;
@@ -1448,9 +1472,11 @@
 
     function clearPausedLoadOnUserClick(event) {
         const el = event.target;
+        yepLog('[clearPausedLoadOnUserClick] entered, el=' + el);
         if (!el || typeof el.closest !== 'function') return;
         // Handle click on video or play controls - release guard and allow play
         if (el.closest('video') || el.closest('.ytp-play-button, .ytp-large-play-button')) {
+            yepLog('[clearPausedLoadOnUserClick] matching play control, releasing guard');
             pausedLoadVideoId = null;
             interactedVideoId = getVideoId();
             userInteracted = true;
