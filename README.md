@@ -8,7 +8,7 @@ YouTube's layout beyond adding one small button to the player controls
 (and, when opted in, replacing translated text with the original text).
 
 - **File:** [`youtube-enhanced-playback.user.js`](youtube-enhanced-playback.user.js)
-- **Version:** 1.0.17 (userscript `@version`); package.json 1.0.17
+- **Version:** 1.0.18 (userscript `@version`); package.json 1.0.18
 - **Runs on:** `*://www.youtube.com/*` (`@run-at document-start`). Playback
   features (speed, tab title, paused load, timecode) act only on
   `/watch?v=…` pages; their per-video state is cleared when you navigate away
@@ -428,6 +428,7 @@ Version numbers match `@version` in `youtube-enhanced-playback.user.js`; commit 
 
 | Version | Notes |
 | --- | --- |
+| 1.0.18 | Fix: prevent video from pausing shortly after user clicks play (race condition between capture-phase pointerdown and YouTube's play event); version bump |
 | 1.0.17 | Pointer presses on play controls now call `preventDefault()` before releasing the paused-load guard and starting playback (`242c0ed`, PR #12; version bump `7b0c2cc`) |
 | 1.0.16 | Added the `userInteracted` flag: after the user explicitly plays, autoplay `play` events and the late-player safety net no longer re-pause the video (`2cc6a49`, PR #11; version bump `a756a83`) |
 | 1.0.15 | Timecode stamping excludes the first 10% and last 10% of a finite video (removing `t` in those bands); pointer guard release tries to play the video (and calls `video.autoplay = false`); `video.autoplay = false` is also set proactively on the late-player path; fatal original-title failures re-enable after 10 minutes (600 000 ms) instead of staying off; error popups removed (`alertError` is a no-op, console logging only) (`1d68384`, `a998406`, `1f23bb3`, PRs #7–#9; version bump `76ba85a`, PR #10) |
