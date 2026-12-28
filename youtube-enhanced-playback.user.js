@@ -1330,20 +1330,20 @@
         // video ID, do not block – they may have clicked play during
         // the startup window and the delayed init must not re-pause.
         if (interactedVideoId && getVideoId() === interactedVideoId) return;
-        if (pausedLoadVideoId && getVideoId() === pausedLoadVideoId) {
-            // Block YouTube's autoplay call. A real user click clears
-            // this flag first (see listeners registered below), and
-            // YouTube sometimes fires 'play' from its own
-            // play-button handler behind such a click — so the pause
-            // is deferred one tick and re-checked: if the user
-            // interacted in between, the play is honoured.
-            const guardFor = pausedLoadVideoId;
-            setTimeout(() => {
-                if (guardFor === pausedLoadVideoId && getVideoId() === pausedLoadVideoId) {
-                    video.pause();
-                }
-            }, 0);
-        }
+        // If pausedLoadVideoId is null or mismatched, there's nothing to pause
+        if (!pausedLoadVideoId || getVideoId() !== pausedLoadVideoId) return;
+        // Block YouTube's autoplay call. A real user click clears
+        // this flag first (see listeners registered below), and
+        // YouTube sometimes fires 'play' from its own
+        // play-button handler behind such a click — so the pause
+        // is deferred one tick and re-checked: if the user
+        // interacted in between, the play is honoured.
+        const guardFor = pausedLoadVideoId;
+        setTimeout(() => {
+            if (guardFor === pausedLoadVideoId && getVideoId() === pausedLoadVideoId) {
+                video.pause();
+            }
+        }, 0);
     }
 
     // The only pointer targets that mean "play": the play buttons
@@ -1363,11 +1363,17 @@
 
     function isPlayControlElement(el) {
         if (!el || typeof el.closest !== 'function') return false;
+        // Primary: match known YouTube play control selectors
         if (el.closest(USER_PLAY_SELECTOR)) return true;
+        // Secondary: match any button with a play-related label
         const button = el.closest('button');
-        if (!button) return false;
-        const label = `${button.title || ''} ${button.getAttribute?.('aria-label') || ''}`;
-        return USER_PLAY_TITLE_RE.test(label);
+        if (button) {
+            const label = `${button.title || ''} ${button.getAttribute?.('aria-label') || ''}`;
+            if (USER_PLAY_TITLE_RE.test(label)) return true;
+        }
+        // Tertiary: if the element is or is inside a video tag, treat as play
+        if (el.tagName === 'VIDEO' || el.closest('video')) return true;
+        return false;
     }
 
     function clearPausedLoadOnUserPlay(event) {
@@ -1438,6 +1444,30 @@
         pausedLoadVideoId = null;
         interactedVideoId = getVideoId();
         userInteracted = true;
+    }
+
+    function clearPausedLoadOnUserClick(event) {
+        const el = event.target;
+        if (!el || typeof el.closest !== 'function') return;
+        // Handle click on video or play controls - release guard and allow play
+        if (el.closest('video') || el.closest('.ytp-play-button, .ytp-large-play-button')) {
+            pausedLoadVideoId = null;
+            interactedVideoId = getVideoId();
+            userInteracted = true;
+            // After releasing the guard, try to play the video if ready.
+            const video = document.querySelector('video');
+            if (video) {
+                video.autoplay = false;
+                try { video.play().catch(() => {/* ignore */}); } catch (_) {/* ignore */};
+                // Also attempt to play via the YouTube player API.
+                const player = document.getElementById('movie_player');
+                if (player) {
+                    try {
+                        player.contentWindow.postMessage('{"event":"command","func":"playVideo","args":""}', '*');
+                    } catch (_) {/* ignore */}
+                }
+            }
+        }
     }
 
     function ensureVideoListeners(video) {
@@ -1581,6 +1611,7 @@
     // so an explicit user play always wins over the autoplay block.
     document.addEventListener('pointerdown', clearPausedLoadOnUserPlay, true);
     document.addEventListener('keydown', clearPausedLoadOnUserKey, true);
+    document.addEventListener('click', clearPausedLoadOnUserClick, true);
 
     // Opt-in original-title restoration: inert until the user stores a
     // YouTube Data API key via the userscript-manager menu command.
