@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         YouTube Enhanced Playback
 // @namespace    YT_Ench_Play
-// @version      1.0.18
+// @version      1.0.14
 // @description  Enhance YouTube with timecode URL, 2x speed, improved title, paused load, and optional original-title restoration
 // @match        *://www.youtube.com/*
 // @run-at       document-start
@@ -83,9 +83,14 @@
         try { console.error(LOG_PREFIX, ...args); } catch (_) { /* console unavailable */ }
     }
 
-    // Generic popup for ANY error; disabled – no UI alert shown.
+    // Generic popup for ANY error; the details are logged ([YEP])
+    // by the caller before/around this. Never put error specifics
+    // in the popup text itself.
     function alertError() {
-        // previously showed a generic error popup; now a no‑op.
+        const now = Date.now();
+        if (now - lastErrorAlertAt < ERROR_ALERT_COOLDOWN_MS) return;
+        lastErrorAlertAt = now;
+        try { window.alert(ERROR_ALERT_TEXT); } catch (_) { /* alert blocked: the [YEP] log line still stands */ }
     }
 
     // One-line rendering of an unknown thrown value, for log lines.
@@ -162,61 +167,11 @@
         }
     }
 
-    function antiTranslateFetch(cb) {
-        const now = Date.now();
-
-        // 1️⃣  If another tab is currently fetching, queue this one.
-        if (antiTranslateGlobalLock) {
-            antiTranslateFetchQueue = antiTranslateFetchQueue || [];
-            antiTranslateFetchQueue.push(cb);
-            yepLog('[antiTranslate] request queued (another tab is fetching)');
-            return;
-        }
-
-        // 2️⃣  Enforce minimum interval since the last request.
-        const elapsed = now - antiTranslateLastTs;
-        if (elapsed < ANTI_TRANSLATE_MIN_INTERVAL) {
-            const wait = ANTI_TRANSLATE_MIN_INTERVAL - elapsed;
-            yepLog('[antiTranslate] throttling: waiting ' + wait + ' ms');
-            antiTranslateGlobalLock = true; // hold the lock while we wait
-            setTimeout(() => {
-                antiTranslateGlobalLock = false;
-                // after the wait we fall through to the actual request
-                antiTranslateLastTs = Date.now();
-                cb();
-            }, wait);
-            return;
-        }
-
-        // 3️⃣  Normal path – claim the lock, run the callback, release it.
-        antiTranslateGlobalLock = true;
-        antiTranslateLastTs = Date.now();
-
-        try {
-            cb(); // the real request (GM_xmlhttpRequest or page XHR)
-        } finally {
-            antiTranslateGlobalLock = false;
-
-            // 4️⃣  Process queued request (if any) immediately after we release.
-            if (antiTranslateFetchQueue.length) {
-                const next = antiTranslateFetchQueue.shift();
-                antiTranslateGlobalLock = true; // lock for the next queued call
-                antiTranslateLastTs = Date.now(); // keep timestamp consistent
-                next();
-            }
-        }
-    }
-
     let antiTranslateSettingsLoaded = false;
     let antiTranslateSettingsPromise = null;
     let antiTranslateEnabled = false;
     let antiTranslateApiKey = '';
     let antiTranslateUnavailable = false; // set after a FATAL request failure (this session)
-    let antiTranslateErrorTimeout = 0; // timeout ID for the 10‑minute re‑enable
-    let antiTranslateGlobalLock = false;
-    let antiTranslateFetchQueue = [];
-    let antiTranslateLastTs = 0;
-    const ANTI_TRANSLATE_MIN_INTERVAL = 1000; // ms – minimum interval between any two API calls across all tabs
     let antiTranslateRetryAt = 0; // next allowed fetch after a transient failure
     let antiTranslateFailureCount = 0; // consecutive transient failures (backoff)
     let antiTranslateFailureNotified = false; // already told the user this session
@@ -241,7 +196,6 @@
 
     // Videos load paused until the user explicitly plays them.
     let pausedLoadVideoId = null;
-    let userInteracted = false;
     // Video the user already pressed play on, so a delayed init()
     // does not re-pause playback they explicitly started.
     let interactedVideoId = null;
@@ -608,13 +562,6 @@
 
     function markAntiTranslateUnavailable(reason, { silent = false } = {}) {
         antiTranslateUnavailable = true;
-        // Schedule re‑enable after 10 minutes (600 000 ms) unless a new error occurs sooner.
-        clearTimeout(antiTranslateErrorTimeout);
-        antiTranslateErrorTimeout = setTimeout(() => {
-            antiTranslateUnavailable = false;
-            antiTranslateErrorTimeout = 0;
-            yepWarn('Original titles re‑enabled after 10‑minute timeout.');
-        }, 600_000);
         yepError(
             'Original titles unavailable: ' + reason +
             ' The feature is disabled for this session. Check the key' +
@@ -623,7 +570,7 @@
         );
         if (!silent && !antiTranslateFailureNotified) {
             antiTranslateFailureNotified = true;
-            // // alertError(); // removed // popup removed – no UI alert shown
+            alertError();
         }
     }
 
@@ -637,7 +584,7 @@
             `Original-title request failed; retrying in ${Math.round(backoffMs / 1000)}s ` +
             `(consecutive failures: ${antiTranslateFailureCount}).`
         );
-        // alertError(); // removed
+        alertError();
     }
 
     // Page XHR first — exactly like the original
@@ -731,7 +678,7 @@
                     error: gmError,
                     context: `page XHR also failed: ${describeError(pageError)}`,
                 });
-                // alertError(); // removed
+                alertError();
                 throw gmError;
             }
         }
@@ -807,7 +754,7 @@
                     `url=${redactApiKey(url)} | videoIds=${extractApiIds(url)} | ` +
                     `responseSnippet=${JSON.stringify(String(responseText || '').trim().slice(0, 200))}`
                 );
-                // alertError(); // removed
+                alertError();
                 noteTransientFailure();
                 return { ok: false, transient: true };
             }
@@ -1175,7 +1122,7 @@
                             'Failed to toggle original titles from the menu: ' +
                             describeError(menuError)
                         );
-                        // alertError(); // removed
+                        alertError();
                     });
                 });
         } catch (menuError) {
@@ -1293,15 +1240,6 @@
             video.dataset.ytBoundVideoId !== getVideoId()) return;
 
         const url = new URL(window.location.href); // preserves v, list, hash, etc.
-        const duration = video.duration;
-        const lower = Number.isFinite(duration) && duration > 0 ? duration * 0.1 : 0;
-        const upper = Number.isFinite(duration) && duration > 0 ? duration * 0.9 : Infinity;
-        // Exclude first 10% and last 10% of video from timecode stamping.
-        if (duration > 0 && (video.currentTime <= lower || video.currentTime >= upper)) {
-            url.searchParams.delete('t');
-            window.history.replaceState(null, '', url.toString());
-            return;
-        }
         url.searchParams.set('t', String(Math.floor(video.currentTime)));
         window.history.replaceState(null, '', url.toString());
     }
@@ -1322,13 +1260,22 @@
     }
 
     function onAutoplayPlay(event) {
-        if (userInteracted) return;
         const video = event.currentTarget;
-        // Additionally, if the user just interacted with this specific
-        // video ID, do not block – they may have clicked play during
-        // the startup window and the delayed init must not re-pause.
-        if (interactedVideoId && getVideoId() === interactedVideoId) return;
         if (pausedLoadVideoId && getVideoId() === pausedLoadVideoId) {
+            // Block YouTube's autoplay call. A real user click clears
+            // this flag first (see listeners registered below), and
+            // YouTube sometimes fires 'play' from its own
+            // play-button handler behind such a click — so the pause
+            // is deferred one tick and re-checked: if the user
+            // interacted in between, the play is honoured.
+            const guardFor = pausedLoadVideoId;
+            setTimeout(() => {
+                if (guardFor === pausedLoadVideoId && getVideoId() === pausedLoadVideoId) {
+                    video.pause();
+                }
+            }, 0);
+        }
+    }
 
     // The only pointer targets that mean "play": the play buttons
     // themselves, the video/large-play-button overlay, and the
@@ -1347,22 +1294,15 @@
 
     function isPlayControlElement(el) {
         if (!el || typeof el.closest !== 'function') return false;
-        // Primary: match known YouTube play control selectors
         if (el.closest(USER_PLAY_SELECTOR)) return true;
-        // Secondary: match any button with a play-related label
         const button = el.closest('button');
-        if (button) {
-            const label = `${button.title || ''} ${button.getAttribute?.('aria-label') || ''}`;
-            if (USER_PLAY_TITLE_RE.test(label)) return true;
-        }
-        // Tertiary: if the element is or is inside a video tag, treat as play
-        if (el.tagName === 'VIDEO' || el.closest('video')) return true;
-        return false;
+        if (!button) return false;
+        const label = `${button.title || ''} ${button.getAttribute?.('aria-label') || ''}`;
+        return USER_PLAY_TITLE_RE.test(label);
     }
 
     function clearPausedLoadOnUserPlay(event) {
         const el = event.target;
-        yepLog('[clearPausedLoadOnUserPlay] entered', { el, isPlayControlElement: el ? !!el.closest(USER_PLAY_SELECTOR) : false });
         // Duck-type instead of `instanceof Element`: at
         // document-start the sandbox/window may belong to a realm
         // where this test is false for real DOM nodes.
@@ -1372,29 +1312,8 @@
         // for the current video. document-start + capture-phase: the
         // new video's paused-load decision depends on this having run.
         if (isPlayControlElement(el)) {
-            yepLog('[clearPausedLoadOnUserPlay] is play control, releasing guard');
-            if (event && typeof event.preventDefault === "function") event.preventDefault();
             pausedLoadVideoId = null;
             interactedVideoId = getVideoId();
-            userInteracted = true;
-            yepLog('[clearPausedLoadOnUserPlay] set: pausedLoadVideoId=null, interactedVideoId=' + interactedVideoId + ', userInteracted=true');
-            // After releasing the guard, try to play the video if ready.
-            const video = document.querySelector('video');
-            if (video) {
-                yepLog('[clearPausedLoadOnUserPlay] attempting video.play()');
-                video.autoplay = false;
-                try { video.play().catch(() => {/* ignore */}); } catch (_) {/* ignore */};
-                // Also attempt to play via the YouTube player API.
-                const player = document.getElementById('movie_player');
-                if (player) {
-                    yepLog('[clearPausedLoadOnUserPlay] attempting movie_player postMessage');
-                    try {
-                        player.contentWindow.postMessage('{"event":"command","func":"playVideo","args":""}', '*');
-                    } catch (_) {/* ignore */}
-                }
-            }
-        } else {
-            yepLog('[clearPausedLoadOnUserPlay] NOT a play control element, skipping');
         }
     }
 
@@ -1432,36 +1351,8 @@
             typeof target.closest === 'function' &&
             target.closest('.ytp-chrome-bottom, .ytp-right-controls')) return;
 
-        yepLog('[clearPausedLoadOnUserKey] releasing guard');
         pausedLoadVideoId = null;
         interactedVideoId = getVideoId();
-        userInteracted = true;
-    }
-
-    function clearPausedLoadOnUserClick(event) {
-        const el = event.target;
-        yepLog('[clearPausedLoadOnUserClick] entered, el=' + el);
-        if (!el || typeof el.closest !== 'function') return;
-        // Handle click on video or play controls - release guard and allow play
-        if (el.closest('video') || el.closest('.ytp-play-button, .ytp-large-play-button')) {
-            yepLog('[clearPausedLoadOnUserClick] matching play control, releasing guard');
-            pausedLoadVideoId = null;
-            interactedVideoId = getVideoId();
-            userInteracted = true;
-            // After releasing the guard, try to play the video if ready.
-            const video = document.querySelector('video');
-            if (video) {
-                video.autoplay = false;
-                try { video.play().catch(() => {/* ignore */}); } catch (_) {/* ignore */};
-                // Also attempt to play via the YouTube player API.
-                const player = document.getElementById('movie_player');
-                if (player) {
-                    try {
-                        player.contentWindow.postMessage('{"event":"command","func":"playVideo","args":""}', '*');
-                    } catch (_) {/* ignore */}
-                }
-            }
-        }
     }
 
     function ensureVideoListeners(video) {
@@ -1482,10 +1373,6 @@
             // re-tag so onPause validates against the new video id.
             currentVideo.dataset.ytBoundVideoId = getVideoId();
 
-            // Unless the user has explicitly interacted, do not pause after
-            // loadedmetadata (e.g. after SPA source swap). Respect the
-            // user's play intention.
-            if (userInteracted) return;
             if (pausedLoadVideoId && getVideoId() === pausedLoadVideoId) {
                 currentVideo.autoplay = false;
                 currentVideo.pause();
@@ -1605,7 +1492,6 @@
     // so an explicit user play always wins over the autoplay block.
     document.addEventListener('pointerdown', clearPausedLoadOnUserPlay, true);
     document.addEventListener('keydown', clearPausedLoadOnUserKey, true);
-    document.addEventListener('click', clearPausedLoadOnUserClick, true);
 
     // Opt-in original-title restoration: inert until the user stores a
     // YouTube Data API key via the userscript-manager menu command.
@@ -1670,8 +1556,7 @@
         applySpeed(video);
         ensureVideoListeners(video);
 
-        video.autoplay = false;
-        if (!userInteracted && pausedLoadVideoId === getVideoId()) {
+        if (pausedLoadVideoId === getVideoId()) {
             video.autoplay = false;
             video.pause();
         }
