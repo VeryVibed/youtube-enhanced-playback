@@ -1053,12 +1053,8 @@
             'The key is stored only in your userscript manager storage on this device.',
             'It is sent only to www.googleapis.com.'
         ].join('\n');
-        let entered = '';
-        try {
-            entered = window.prompt(instructions, antiTranslateApiKey || '') || '';
-        } catch (_) {
-            entered = '';
-        }
+        let entered;
+        try { entered = window.prompt(instructions, antiTranslateApiKey || '') || ''; } catch (_) { entered = ''; }
         entered = String(entered || '').trim();
 
         if (!entered) {
@@ -1207,8 +1203,10 @@
             });
         }
 
-        if (button.parentElement !== controls || controls.firstChild !== button) {
-            controls.insertBefore(button, controls.firstChild);
+        if (button.parentElement !== controls) {
+            const existing = document.getElementById(BUTTON_ID);
+            if (existing) existing.remove();
+            controls.appendChild(button);
         }
         syncButtonLabel(button);
         return true;
@@ -1441,7 +1439,7 @@
         // play on during the startup window.
         if (resetSpeed) {
             speedIndex = DEFAULT_SPEED_INDEX;
-            pausedLoadVideoId = interactedVideoId === videoId ? null : videoId;
+            pausedLoadVideoId = interactedVideoId && interactedVideoId === videoId ? null : videoId;
         }
 
         applySpeed(video);
@@ -1469,12 +1467,6 @@
     // the *old* chain cannot cancel the new video's (single timer slot).
     const debouncedInit = debounce(() => {
         bumpAntiTranslateGeneration();
-        if (lockedVideoId && lockedVideoId !== getVideoId()) clearTitleLock();
-        else if (titleRetryTimer) {
-            titleLockGeneration += 1;
-            clearTimeout(titleRetryTimer);
-            titleRetryTimer = null;
-        }
         init(true, 0);
     }, NAVIGATE_DEBOUNCE_MS);
     document.addEventListener('yt-navigate-finish', debouncedInit);
@@ -1486,8 +1478,10 @@
     const debouncedEnsureButton = debounce(() => {
         if (!isWatchPage()) return;
         if (document.getElementById(BUTTON_ID)) return;
+        // skip if button already present and visible
+        if (document.querySelector('#' + BUTTON_ID + ':not(.hidden)')) return;
         ensureSpeedButton();
-    }, NAVIGATE_DEBOUNCE_MS);
+    }, 800);
     const controlsObserver = new MutationObserver(debouncedEnsureButton);
     document.addEventListener('DOMContentLoaded', () => {
         if (document.body) {
