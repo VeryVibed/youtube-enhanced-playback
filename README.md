@@ -8,7 +8,7 @@ YouTube's layout beyond adding one small button to the player controls
 (and, when opted in, replacing translated text with the original text).
 
 - **File:** [`youtube-enhanced-playback.user.js`](youtube-enhanced-playback.user.js)
-- **Version:** 1.0.18 (userscript `@version`); package.json 1.0.18
+- **Version:** 1.0.19 (userscript `@version`); package.json 1.0.19
 - **Runs on:** `*://www.youtube.com/*` (`@run-at document-start`). Playback
   features (speed, tab title, paused load, timecode) act only on
   `/watch?v=…` pages; their per-video state is cleared when you navigate away
@@ -428,6 +428,7 @@ Version numbers match `@version` in `youtube-enhanced-playback.user.js`; commit 
 
 | Version | Notes |
 | --- | --- |
+| 1.0.19 | Timecode URL 10% start/end bands remove `?t` (instead of stamping); fatal API errors (400/401) auto re-enable after 10 min; removed error popups (console-only `[YEP]` logging); `history.replaceState` preserves YouTube SPA state; fatal/transient backoff state cleanly separated; regression tests for timecode bands and fatal retry flow |
 | 1.0.18 | Fix: prevent video from pausing shortly after user clicks play (race condition between capture-phase pointerdown and YouTube's play event); version bump |
 | 1.0.17 | Pointer presses on play controls now call `preventDefault()` before releasing the paused-load guard and starting playback (`242c0ed`, PR #12; version bump `7b0c2cc`) |
 | 1.0.16 | Added the `userInteracted` flag: after the user explicitly plays, autoplay `play` events and the late-player safety net no longer re-pause the video (`2cc6a49`, PR #11; version bump `a756a83`) |
@@ -440,4 +441,4 @@ Version numbers match `@version` in `youtube-enhanced-playback.user.js`; commit 
 | 1.0.6 | Initial commit in this repository: 2× speed button, locked `Channel — Nm - Title` tab title, paused load, and timecode URL; `@updateURL`/`@downloadURL`; stale-retry generation guards; delayed-init no longer re-pauses an already-playing video; pause no longer stamps `t=0`/ended/stale-video times; non-watch SPA pages ignored; speed button restored after control-bar re-renders; invalid durations rejected; Ctrl/Cmd/Alt+`K` no longer releases the paused-load guard (`fbc4604`, PR #1) |
 | 1.0.5 | Original feature set before this repository's git history (as recorded by the earlier README): timecode URL, 2× speed button, locked `Channel — Nm - Title` tab title, paused load |
 
-`@version` values 1.0.10, 1.0.12, and 1.0.13 never appear in this repository's git history; the page-XHR/403 changes attributed to 1.0.13 in older READMEs shipped in the 1.0.14 source commit (`f08b551`). Commits `1d68384` and `a998406` also still carried `@version 1.0.14` before the 1.0.15 bump, so their popup-removal and 10-minute re-enable changes are listed under 1.0.15.
+`@version` values 1.0.10, 1.0.12, and 1.0.13 never appear in this repository's git history; the page-XHR/403 changes attributed to 1.0.13 in older READMEs shipped in the 1.0.14 source commit (`f08b551`). Commits `1d68384` and `a998406` also still carried `@version 1.0.14` before the 1.0.15 bump, so their popup-removal and 10-minute re-enable changes are listed under 1.0.15. Version 1.0.19 consolidates the 10% timecode band, 10-minute fatal re-enable, popup removal, and SPA state preservation into a single release.

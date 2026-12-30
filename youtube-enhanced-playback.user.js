@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         YouTube Enhanced Playback
 // @namespace    YT_Ench_Play
-// @version      1.0.14
+// @version      1.0.19
 // @description  Enhance YouTube with timecode URL, 2x speed, improved title, paused load, and optional original-title restoration
 // @match        *://www.youtube.com/*
 // @run-at       document-start
@@ -50,26 +50,15 @@
     const ANTI_TRANSLATE_API_MAX_IDS = 50; // videos.list accepts at most 50 ids
     const ANTI_TRANSLATE_CACHE_MAX = 100;
     const ANTI_TRANSLATE_SCAN_DEBOUNCE_MS = 350;
+    const ANTI_TRANSLATE_FATAL_RETRY_MS = 600_000; // 10 minutes
 
     /* ---------------- Logging ----------------
      * Every console message from this script goes through yepLog /
      * yepWarn / yepError and starts with "[YEP] " — filter the
      * console by "[YEP]" to see only this script. No bare
-     * console.* call may appear anywhere else in the file.
-     *
-     * alertError() is the single user-facing error popup: it always
-     * shows the SAME generic text ("check the console"); all actual
-     * detail lives in the [YEP] console line logged just before it.
-     * It is throttled (once per ERROR_ALERT_COOLDOWN_MS) so a flapping
-     * network cannot stack modal dialogs. */
+     * console.* call may appear anywhere else in the file. */
 
     const LOG_PREFIX = '[YEP] ';
-    const ERROR_ALERT_TEXT =
-        'YouTube Enhanced Playback: an error occurred.\n\n' +
-        'Please open the browser console (F12) and look for the [YEP] log messages ' +
-        'for details.';
-    const ERROR_ALERT_COOLDOWN_MS = 60_000;
-    let lastErrorAlertAt = 0;
 
     function yepLog(...args) {
         try { console.log(LOG_PREFIX, ...args); } catch (_) { /* console unavailable */ }
@@ -81,16 +70,6 @@
 
     function yepError(...args) {
         try { console.error(LOG_PREFIX, ...args); } catch (_) { /* console unavailable */ }
-    }
-
-    // Generic popup for ANY error; the details are logged ([YEP])
-    // by the caller before/around this. Never put error specifics
-    // in the popup text itself.
-    function alertError() {
-        const now = Date.now();
-        if (now - lastErrorAlertAt < ERROR_ALERT_COOLDOWN_MS) return;
-        lastErrorAlertAt = now;
-        try { window.alert(ERROR_ALERT_TEXT); } catch (_) { /* alert blocked: the [YEP] log line still stands */ }
     }
 
     // One-line rendering of an unknown thrown value, for log lines.
@@ -171,10 +150,10 @@
     let antiTranslateSettingsPromise = null;
     let antiTranslateEnabled = false;
     let antiTranslateApiKey = '';
-    let antiTranslateUnavailable = false; // set after a FATAL request failure (this session)
+    let antiTranslateUnavailable = false; // set after a FATAL request failure (until retry timer or manual reset)
+    let antiTranslateErrorTimeout = null; // timeout ID for the 10-minute fatal-error re-enable
     let antiTranslateRetryAt = 0; // next allowed fetch after a transient failure
     let antiTranslateFailureCount = 0; // consecutive transient failures (backoff)
-    let antiTranslateFailureNotified = false; // already told the user this session
     let antiTranslateScanInFlight = false;
     let antiTranslateScanQueued = false;
     let antiTranslateObserver = null; // installed once; boot may call setup twice
@@ -536,11 +515,7 @@
     // Google's body is e.g. {"error":{...,"message":"API key not valid...",
     // "status":"PERMISSION_DENIED"}} or errors[0].reason =
     // 'apiKeyInvalid' | 'quotaExceeded' | 'userRateLimitExceeded'.
-    // Backwards-compatible one-liner (used in log contexts that only
-    // need the short form); full explanation is explainApiError above.
-    function describeApiError(status, bodyText) {
-        return explainApiError(status, bodyText).summary;
-    }
+
 
     function isFatalApiFailure(status, bodyText) {
         // 400 with an API-key-invalid body, or 401: bad key — retrying
@@ -560,18 +535,32 @@
         return status === 401;
     }
 
-    function markAntiTranslateUnavailable(reason, { silent = false } = {}) {
+    function clearAntiTranslateErrorTimer() {
+        if (antiTranslateErrorTimeout !== null) {
+            clearTimeout(antiTranslateErrorTimeout);
+            antiTranslateErrorTimeout = null;
+        }
+    }
+
+    function markAntiTranslateUnavailable(reason) {
         antiTranslateUnavailable = true;
+        // Fatal supersedes any transient backoff window.
+        antiTranslateRetryAt = 0;
+        antiTranslateFailureCount = 0;
+        // Re-enable after 10 minutes from the latest fatal failure.
+        clearAntiTranslateErrorTimer();
+        antiTranslateErrorTimeout = setTimeout(() => {
+            antiTranslateErrorTimeout = null;
+            antiTranslateUnavailable = false;
+            yepWarn('Original titles re-enabled after 10-minute timeout.');
+            queueAntiTranslateScan();
+        }, ANTI_TRANSLATE_FATAL_RETRY_MS);
         yepError(
             'Original titles unavailable: ' + reason +
-            ' The feature is disabled for this session. Check the key' +
+            ' The feature is paused for 10 minutes. Check the key' +
             ' (YouTube Data API v3 enabled) via the userscript-manager' +
-            ' menu, then reload the page.'
+            ' menu to fix or re-enable it sooner.'
         );
-        if (!silent && !antiTranslateFailureNotified) {
-            antiTranslateFailureNotified = true;
-            alertError();
-        }
     }
 
     function noteTransientFailure() {
@@ -584,7 +573,6 @@
             `Original-title request failed; retrying in ${Math.round(backoffMs / 1000)}s ` +
             `(consecutive failures: ${antiTranslateFailureCount}).`
         );
-        alertError();
     }
 
     // Page XHR first — exactly like the original
@@ -678,7 +666,6 @@
                     error: gmError,
                     context: `page XHR also failed: ${describeError(pageError)}`,
                 });
-                alertError();
                 throw gmError;
             }
         }
@@ -720,7 +707,7 @@
                     const fatal = isFatalApiFailure(status, responseText);
                     if (fatal) {
                         markAntiTranslateUnavailable(
-                            `YouTube Data API rejected the key (${describeApiError(status, responseText)}).`
+                            `YouTube Data API rejected the key (${explainApiError(status, responseText).summary}).`
                         );
                     } else {
                         noteTransientFailure();
@@ -754,7 +741,6 @@
                     `url=${redactApiKey(url)} | videoIds=${extractApiIds(url)} | ` +
                     `responseSnippet=${JSON.stringify(String(responseText || '').trim().slice(0, 200))}`
                 );
-                alertError();
                 noteTransientFailure();
                 return { ok: false, transient: true };
             }
@@ -1042,8 +1028,11 @@
     }
 
     function setAntiTranslateEnabled(enabled) {
+        clearAntiTranslateErrorTimer();
         antiTranslateEnabled = Boolean(enabled && antiTranslateApiKey);
         antiTranslateUnavailable = false;
+        antiTranslateRetryAt = 0;
+        antiTranslateFailureCount = 0;
         if (antiTranslateEnabled) {
             // Enabling via the menu must install the observer too;
             // otherwise only links in the DOM at this instant restore
@@ -1074,18 +1063,24 @@
 
         if (!entered) {
             bumpAntiTranslateGeneration();
+            clearAntiTranslateErrorTimer();
             antiTranslateApiKey = '';
             antiTranslateEnabled = false;
             antiTranslateUnavailable = false;
+            antiTranslateRetryAt = 0;
+            antiTranslateFailureCount = 0;
             await gmDeleteValue(YT_API_KEY_STORAGE_KEY);
             await gmSetValue(ANTI_TRANSLATE_ENABLED_STORAGE_KEY, false);
             queueAntiTranslateScan();
             return;
         }
 
+        clearAntiTranslateErrorTimer();
         antiTranslateApiKey = entered;
         antiTranslateEnabled = true;
         antiTranslateUnavailable = false;
+        antiTranslateRetryAt = 0;
+        antiTranslateFailureCount = 0;
         bumpAntiTranslateGeneration();
         await gmSetValue(YT_API_KEY_STORAGE_KEY, entered);
         await gmSetValue(ANTI_TRANSLATE_ENABLED_STORAGE_KEY, true);
@@ -1122,7 +1117,6 @@
                             'Failed to toggle original titles from the menu: ' +
                             describeError(menuError)
                         );
-                        alertError();
                     });
                 });
         } catch (menuError) {
@@ -1240,8 +1234,21 @@
             video.dataset.ytBoundVideoId !== getVideoId()) return;
 
         const url = new URL(window.location.href); // preserves v, list, hash, etc.
+        const duration = video.duration;
+        // First/last 10% of a finite video: remove any existing t instead
+        // of stamping a near-useless timecode. Live/non-finite videos have
+        // no band and fall through to normal stamping.
+        if (Number.isFinite(duration) && duration > 0) {
+            const lower = duration * 0.1;
+            const upper = duration * 0.9;
+            if (video.currentTime <= lower || video.currentTime >= upper) {
+                url.searchParams.delete('t');
+                window.history.replaceState(window.history.state, '', url.toString());
+                return;
+            }
+        }
         url.searchParams.set('t', String(Math.floor(video.currentTime)));
-        window.history.replaceState(null, '', url.toString());
+        window.history.replaceState(window.history.state, '', url.toString());
     }
 
     function onPause(event) {

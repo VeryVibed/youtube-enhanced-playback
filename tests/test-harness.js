@@ -219,9 +219,8 @@ function makeEnv(url, opts) {
   const gmRequests = [];
   const pageRequests = [];
   const allRequests = () => pageRequests.concat(gmRequests);
-  // Captured script console + alerts, for TEST 24/25/26 assertions.
+  // Captured script console calls for assertions.
   const consoleCalls = []; // { level, args } — args[0] should be '[YEP] '
-  const alerts = [];
   const fakeConsole = {
     log: (...a) => consoleCalls.push({ level: 'log', args: a }),
     warn: (...a) => consoleCalls.push({ level: 'warn', args: a }),
@@ -241,7 +240,6 @@ function makeEnv(url, opts) {
       window._lastPrompt = { message, def };
       return promptAnswers.length ? promptAnswers.shift() : '';
     },
-    alert(message) { alerts.push(String(message)); },
     GM: {
       async getValue(key, fallback) {
         return Object.prototype.hasOwnProperty.call(gmStore, key) ? gmStore[key] : fallback;
@@ -295,16 +293,20 @@ function makeEnv(url, opts) {
     }
   }
 
-  const env = { document, window, location, replaced, registry, documentElement, head, body, gmStore, gmRequests, pageRequests, allRequests, consoleCalls, alerts, menuCommands,
+  const env = { document, window, location, replaced, registry, documentElement, head, body, gmStore, gmRequests, pageRequests, allRequests, consoleCalls, menuCommands,
     fireDocument(type, ev) {
       (document._listeners[type] || []).slice().forEach(l => l.fn(ev || {}));
     },
     fireWindow(type) { (windowListeners[type] || []).slice().forEach(fn => fn({})); },
   };
+  const DateObj = opts.nowFn
+    ? Object.assign(function DateShim(...args) { return args.length ? new Date(...args) : new Date(opts.nowFn()); }, { now: opts.nowFn, parse: Date.parse, UTC: Date.UTC, prototype: Date.prototype })
+    : Date;
   env.sandbox = {
     window, document, Element: El, HTMLElement: El, MutationObserver: MO,
     URL, URLSearchParams, console: fakeConsole,
     setTimeout, clearTimeout, setInterval, clearInterval, queueMicrotask, XMLHttpRequest: FakeXHR,
+    Date: DateObj,
     GM: window.GM, GM_xmlhttpRequest: window.GM_xmlhttpRequest,
     GM_getValue: (k, f) => window.GM.getValue(k, f),
     GM_setValue: (k, v) => window.GM.setValue(k, v),
@@ -361,6 +363,35 @@ function buildWatchPage(env, opts) {
 }
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+// Capture 10-minute (600_000 ms) timers without real waiting or dangling handles.
+function installFatalTimerCapture(env) {
+  const records = new Map();
+  let nextId = 1;
+  const origSetTimeout = env.sandbox.setTimeout;
+  const origClearTimeout = env.sandbox.clearTimeout;
+  env.sandbox.setTimeout = (fn, ms, ...rest) => {
+    if (ms === 600000) {
+      const handle = { fatalTimerId: nextId++ };
+      records.set(handle, { fn: () => fn(...rest), done: false });
+      return handle;
+    }
+    return origSetTimeout(fn, ms, ...rest);
+  };
+  env.sandbox.clearTimeout = (handle) => {
+    if (records.has(handle)) { records.get(handle).done = true; return; }
+    return origClearTimeout(handle);
+  };
+  return {
+    pending: () => [...records.values()].filter(r => !r.done),
+    fireLatest() {
+      const pending = [...records.values()].filter(r => !r.done);
+      const rec = pending[pending.length - 1];
+      rec.done = true; // one-shot timer has now fired
+      rec.fn();
+    }
+  };
+}
 
 (async () => {
   console.log('TEST 1: boot applies 2x, pauses, inserts button, locks title');
@@ -956,6 +987,155 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
     mutate(); await sleep(700);
     assert('403: transient (backoff, no retry storm, not latched as fatal-with-alert-loop)', env.allRequests().length === reqsAfter403, `${reqsAfter403} -> ${env.allRequests().length}`);
   }
+
+  console.log('TEST 24: timecode excludes first/last 10% bands and removes existing t there');
+  {
+    const env = makeEnv('https://www.youtube.com/watch?v=band24&list=PL24#frag');
+    const { video } = buildWatchPage(env, { duration: 1000 });
+    env.load();
+    await sleep(120);
+
+    video.currentTime = 500;
+    video.dispatch('pause');
+    let u = new URL(env.location.href);
+    assert('middle pause stamps t=500', u.searchParams.get('t') === '500', env.location.href);
+
+    video.currentTime = 50;
+    video.dispatch('pause');
+    u = new URL(env.location.href);
+    assert('first 10% removes existing t and keeps other params/hash', !u.searchParams.has('t') && u.searchParams.get('v') === 'band24' && u.searchParams.get('list') === 'PL24' && u.hash === '#frag', env.location.href);
+
+    video.currentTime = 500;
+    video.dispatch('pause');
+    video.currentTime = 950;
+    video.paused = true;
+    video.dispatch('seeked');
+    u = new URL(env.location.href);
+    assert('paused seek in last 10% removes existing t', !u.searchParams.has('t'), env.location.href);
+
+    video.currentTime = 100;
+    video.dispatch('pause');
+    u = new URL(env.location.href);
+    assert('lower boundary (10%) removes t', !u.searchParams.has('t'), env.location.href);
+
+    video.currentTime = 200;
+    video.dispatch('pause');
+    const hrefWithT = env.location.href;
+    const replacedAtMiddle = env.replaced.length;
+    video.currentTime = 0.5;
+    video.dispatch('pause');
+    assert('t<1 guard still wins over band (existing t untouched)', env.location.href === hrefWithT && env.replaced.length === replacedAtMiddle && new URL(env.location.href).searchParams.get('t') === '200', env.location.href);
+
+    video.duration = Infinity;
+    video.currentTime = 20;
+    video.dispatch('pause');
+    u = new URL(env.location.href);
+    assert('live/non-finite duration has no 10% band', u.searchParams.get('t') === '20', env.location.href);
+  }
+
+  console.log('TEST 25: fatal API failure re-enables after 10 minutes; manual reset cancels timer');
+  {
+    const snippets = {
+      fatal25: { title: 'Original Fatal25', description: 'Desc25', channelTitle: 'Chill Channel' }
+    };
+    let failFatal = true;
+    let fatalCalls = 0;
+    const env = makeEnv('https://www.youtube.com/watch?v=fatal25', {
+      gmStore: {
+        'ytEnhancedPlayback.youtubeDataApiKey': 'BADKEY25',
+        'ytEnhancedPlayback.originalTitlesEnabled': true
+      },
+      apiHandler: (url) => {
+        if (failFatal) {
+          fatalCalls++;
+          return { status: 400, json: { error: { message: 'API key not valid. Please pass a valid API key.' } } };
+        }
+        return apiResponseFor(url, snippets);
+      }
+    });
+    const timers = installFatalTimerCapture(env);
+    const page = buildWatchPage(env, { title: 'Translated Fatal25' });
+    env.load();
+    await sleep(1500);
+    assert('fatal: exactly one failed request (no immediate retry storm)', fatalCalls === 1, `fatalCalls=${fatalCalls}`);
+    assert('fatal: one 10-minute re-enable timer scheduled', timers.pending().length === 1, `pending=${timers.pending().length}`);
+
+    const requestsAtFatal = env.allRequests().length;
+    mutate();
+    await sleep(700);
+    assert('fatal: no requests while paused during 10-minute window', env.allRequests().length === requestsAtFatal, `${requestsAtFatal} -> ${env.allRequests().length}`);
+    assert('fatal: h1 still page text during window', env.registry.bySel['h1.ytd-watch-metadata yt-formatted-string'].textContent === 'Translated Fatal25');
+
+    failFatal = false;
+    timers.fireLatest();
+    await sleep(1200);
+    assert('after 10 min: no stale timer left pending', timers.pending().length === 0, `pending=${timers.pending().length}`);
+    assert('after 10 min: feature automatically retried API', env.allRequests().length > requestsAtFatal, `${requestsAtFatal} -> ${env.allRequests().length}`);
+    assert('after 10 min: original title restored', env.registry.bySel['h1.ytd-watch-metadata yt-formatted-string'].textContent === 'Original Fatal25', env.registry.bySel['h1.ytd-watch-metadata yt-formatted-string'].textContent);
+    assert('after 10 min: playback features unaffected', page.video.playbackRate === 2);
+  }
+  {
+    const env2 = makeEnv('https://www.youtube.com/watch?v=fatal25b', {
+      gmStore: {
+        'ytEnhancedPlayback.youtubeDataApiKey': 'BADKEY25B',
+        'ytEnhancedPlayback.originalTitlesEnabled': true
+      },
+      apiHandler: () => ({ status: 401, body: JSON.stringify({ error: { message: 'Unauthorized' } }) })
+    });
+    const timers2 = installFatalTimerCapture(env2);
+    buildWatchPage(env2, { title: 'Translated Fatal25B' });
+    env2.load();
+    await sleep(1200);
+    assert('401 fatal: 10-minute timer scheduled', timers2.pending().length === 1, `pending=${timers2.pending().length}`);
+
+    const cmd = env2.menuCommands.find(c => /original/.test(c.label));
+    env2.window.prompt = () => ''; // user disables/clears key from menu before 10 min
+    cmd.fn();
+    await sleep(500);
+    assert('manual disable before 10 min cancels pending timer', timers2.pending().length === 0, `pending=${timers2.pending().length}`);
+    assert('manual disable still clears stored key', env2.gmStore['ytEnhancedPlayback.youtubeDataApiKey'] === undefined && env2.gmStore['ytEnhancedPlayback.originalTitlesEnabled'] === false);
+  }
+
+  console.log('TEST 26: fatal API failure schedules 10-min timer; retry after timer works');
+  {
+    const snippets = {
+      fatal26: { title: 'Original Fatal26', description: 'Desc', channelTitle: 'Chill Channel' }
+    };
+    let apiCalls = 0;
+    const env = makeEnv('https://www.youtube.com/watch?v=fatal26', {
+      gmStore: {
+        'ytEnhancedPlayback.youtubeDataApiKey': 'BADKEY26',
+        'ytEnhancedPlayback.originalTitlesEnabled': true
+      },
+      apiHandler: (url) => {
+        apiCalls++;
+        if (apiCalls === 1) {
+          // First call: fatal 400 with API key error
+          return { status: 400, json: { error: { message: 'API key not valid. Please pass a valid API key.' } } };
+        } else {
+          // Second call (after 10 min): success
+          return apiResponseFor(url, snippets);
+        }
+      }
+    });
+    const timers = installFatalTimerCapture(env);
+    buildWatchPage(env, { title: 'Translated Fatal26' });
+    env.load();
+    await sleep(1500);
+
+    assert('fatal: first call 400', apiCalls === 1, `apiCalls=${apiCalls}`);
+    assert('fatal: 10-minute timer scheduled', timers.pending().length === 1);
+
+    // Fire 10-min timer; retry should work
+    timers.fireLatest();
+    await sleep(1200);
+
+    assert('after 10 min: no stale timer left', timers.pending().length === 0);
+    assert('after 10 min: real retry happened (second call)', apiCalls === 2, `apiCalls=${apiCalls}`);
+    assert('after 10 min: original title restored', env.registry.bySel['h1.ytd-watch-metadata yt-formatted-string'].textContent === 'Original Fatal26', env.registry.bySel['h1.ytd-watch-metadata yt-formatted-string'].textContent);
+  }
+
+
 
 
 console.log(`\n${passed} passed, ${failed} failed`);
