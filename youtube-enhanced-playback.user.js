@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         YouTube Enhanced Playback
 // @namespace    YT_Ench_Play
-// @version      1.0.20
+// @version      1.0.21
 // @description  Enhance YouTube with timecode URL, 2x speed, improved title, paused load, and optional original-title restoration
 // @match        *://www.youtube.com/*
 // @run-at       document-start
@@ -49,7 +49,7 @@
     const YOUTUBE_DATA_API_URL = 'https://www.googleapis.com/youtube/v3/videos';
     const ANTI_TRANSLATE_API_MAX_IDS = 50; // videos.list accepts at most 50 ids
     const ANTI_TRANSLATE_CACHE_MAX = 100;
-    const ANTI_TRANSLATE_SCAN_DEBOUNCE_MS = 350;
+    const ANTI_TRANSLATE_SCAN_DEBOUNCE_MS = 500; // increased to reduce CPU load with many tabs
     const ANTI_TRANSLATE_FATAL_RETRY_MS = 600_000; // 10 minutes
 
     /* ---------------- Logging ----------------
@@ -181,6 +181,10 @@
 
     // Bumped on every genuine init(); stale retry chains bail out.
     let initGeneration = 0;
+
+    // Page fully loaded: DOM mutation callbacks skip work until then.
+    // This reduces CPU spike during initial page load with many tabs.
+    let pageFullyLoaded = false;
 
     /* ---------------- Helpers ---------------- */
 
@@ -966,6 +970,7 @@
     function queueAntiTranslateScan() {
         if (antiTranslateScanTimer) return;
         if (antiTranslateSettingsLoaded && !isAntiTranslateActive()) return;
+        if (!pageFullyLoaded) return; // wait until page fully loaded
         antiTranslateScanTimer = setTimeout(() => {
             antiTranslateScanTimer = null;
             scanForOriginalTitles().catch((scanError) => {
@@ -1021,6 +1026,9 @@
 
     function setupAntiTranslateObserver() {
         if (antiTranslateObserver) return;
+        // Only observe on watch pages; non-watch pages (Shorts, Home, etc.)
+        // would generate unnecessary mutation callbacks that don't need title restoration.
+        if (!isWatchPage()) return;
         const root = document.body || document.documentElement;
         if (!root || typeof MutationObserver !== 'function') return;
         antiTranslateObserver = new MutationObserver(() => queueAntiTranslateScan());
@@ -1466,6 +1474,7 @@
     // Invalidate any title-retry chain for a different video up front, so
     // the *old* chain cannot cancel the new video's (single timer slot).
     const debouncedInit = debounce(() => {
+        if (!isWatchPage()) return;
         bumpAntiTranslateGeneration();
         init(true, 0);
     }, NAVIGATE_DEBOUNCE_MS);
@@ -1475,16 +1484,19 @@
     // YouTube re-renders .ytp-right-controls (e.g. entering fullscreen)
     // and drops the speed button; put it back without a full re-init.
     // Debounced because the controls subtree mutates constantly.
+    // Skip work during initial page load to reduce CPU spike.
     const debouncedEnsureButton = debounce(() => {
         if (!isWatchPage()) return;
+        if (!pageFullyLoaded) return; // wait until page fully loaded
         if (document.getElementById(BUTTON_ID)) return;
         // skip if button already present and visible
         if (document.querySelector('#' + BUTTON_ID + ':not(.hidden)')) return;
         ensureSpeedButton();
     }, 800);
-    const controlsObserver = new MutationObserver(debouncedEnsureButton);
+    let controlsObserver = null;
     document.addEventListener('DOMContentLoaded', () => {
-        if (document.body) {
+        if (isWatchPage() && document.body) {
+            controlsObserver = new MutationObserver(debouncedEnsureButton);
             controlsObserver.observe(document.body, { childList: true, subtree: true });
         }
     });
@@ -1529,11 +1541,15 @@
         init(true, 0);
     }
     if (document.readyState === 'complete') {
+        pageFullyLoaded = true;
         boot();
     } else {
         // document-start: 'load' is far away; start now and let the
         // retries (and the player safety net below) do their job.
-        window.addEventListener('load', boot, { once: true });
+        window.addEventListener('load', () => {
+            pageFullyLoaded = true;
+            boot();
+        }, { once: true });
         boot();
     }
 
@@ -1541,8 +1557,10 @@
     // exhausted (or never passes through yt-navigate-finish, e.g. a
     // slow first paint) still gets speed + listeners + paused load.
     // Debounced: the subtree mutates constantly.
+    // Skip work during initial page load to reduce CPU spike.
     const debouncedPlayerCheck = debounce(() => {
         if (!isWatchPage()) return;
+        if (!pageFullyLoaded) return; // wait until page fully loaded
         const video = document.querySelector('video');
         if (!video) return;
 
@@ -1568,6 +1586,8 @@
         }
         if (!document.getElementById(BUTTON_ID)) ensureSpeedButton();
     }, NAVIGATE_DEBOUNCE_MS);
-    const playerObserver = new MutationObserver(debouncedPlayerCheck);
-    playerObserver.observe(document.documentElement, { childList: true, subtree: true });
+    if (isWatchPage()) {
+        const playerObserver = new MutationObserver(debouncedPlayerCheck);
+        playerObserver.observe(document.documentElement, { childList: true, subtree: true });
+    }
 })();

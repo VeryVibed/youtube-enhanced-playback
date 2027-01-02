@@ -5,7 +5,7 @@ paused load, timecode URL, and optional original-title restoration via
 YouTube Data API v3. Adds one small button; no layout changes beyond that.
 
 - **File:** [`youtube-enhanced-playback.user.js`](youtube-enhanced-playback.user.js)
-- **Version:** 1.0.20 (userscript `@version`); package.json 1.0.20
+- **Version:** 1.0.21 (userscript `@version`); package.json 1.0.21
 - **Runs on:** `*://www.youtube.com/*` (`@run-at document-start`). Features
   act only on `/watch?v=…` pages; per-video state clears on navigation away.
 - **Requires:** a userscript manager such as
@@ -320,7 +320,7 @@ commit hashes identify the source change and version bump.
 
 | Version | Notes |
 | --- | --- |
-| 1.0.20 | Speed button survives SPA navigation (`appendChild` instead of `insertBefore`); title lock cleared on navigate via `init()`; paused-load guard null-safe against missing `interactedVideoId`; debounced button re-check reduced flicker (800 ms + visible check); API key prompt robust against `window.prompt` throws in private browsers; regression tests pass (124/124) |
+| 1.0.21 | Speed button survives SPA navigation (`appendChild` instead of `insertBefore`); title lock cleared on navigate via `init()`; paused-load guard null-safe against missing `interactedVideoId`; debounced button re-check reduced flicker (800 ms + visible check); API key prompt robust against `window.prompt` throws in private browsers; regression tests pass (124/124); page-load defer reduces CPU spike on many tabs; observer callbacks skip work until `window.load` |
 | 1.0.19 | Timecode URL 10% start/end bands remove `?t` (instead of stamping); fatal API errors (400/401) auto re-enable after 10 min; removed error popups (console-only `[YEP]` logging); `history.replaceState` preserves YouTube SPA state; fatal/transient backoff state cleanly separated; regression tests for timecode bands and fatal retry flow |
 | 1.0.18 | Fix: prevent video from pausing shortly after user clicks play (race condition between capture-phase pointerdown and YouTube's play event); version bump |
 | 1.0.17 | Pointer presses on play controls now call `preventDefault()` before releasing the paused-load guard and starting playback (`242c0ed`, PR #12; version bump `7b0c2cc`) |
